@@ -343,6 +343,10 @@ void EditHistory::end_group() {
 }
 
 bool EditHistory::undo() {
+  // Whatever was open is over: an edit after this starts a group of its own, not the one below.
+  group_depth_ = 0;
+  gesture_ = false;
+  open_group_started_ = false;
   if (undo_.empty()) return false;
   Group g = std::move(undo_.back());
   undo_.pop_back();
@@ -354,6 +358,9 @@ bool EditHistory::undo() {
 }
 
 bool EditHistory::redo() {
+  group_depth_ = 0;
+  gesture_ = false;
+  open_group_started_ = false;
   if (redo_.empty()) return false;
   Group g = std::move(redo_.back());
   redo_.pop_back();

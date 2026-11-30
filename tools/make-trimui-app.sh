@@ -22,6 +22,7 @@ cp "$ROOT/packaging/nextui/launch.sh" "$ROOT/packaging/nextui/README.md" "$APP/"
 cp "$BIN" "$APP/twill.aarch64"  # already stripped (the toolchain links with -s)
 chmod 755 "$APP/launch.sh" "$APP/twill.aarch64"
 "$ROOT/tools/copy-licenses.sh" "$APP/licenses"
+"$ROOT/tools/copy-cheatsheet.sh" "$APP"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
 
 mkdir -p "$(dirname "$OUT")"

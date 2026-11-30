@@ -24,10 +24,39 @@ env:
   SDL_VERSION: 2.32.8  # the headers match what KNULLI ships
 
 jobs:
+  # The cheat sheet (Docs/cheatsheet/): the page with fresh screenshots of this build, and its PDF,
+  # which every package includes. On x86-64 for its Chrome, which prints the PDF.
+  cheatsheet:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build libsdl2-dev zlib1g-dev
+
+      - name: Cheat sheet
+        env:
+          CHROME_FLAGS: --no-sandbox
+        run: |
+          cmake -S . -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/desktop --target twill_screens
+          tools/make-cheatsheet.sh build/desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twill-cheatsheet
+          path: build/cheatsheet
+
   build:
+    needs: cheatsheet
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: twill-cheatsheet
+          path: build/cheatsheet
 
       - name: Tools
         run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build zip libsdl2-2.0-0
@@ -60,6 +89,8 @@ jobs:
         run: build/knulli/twill_tests
 
       - name: Handheld packages
+        env:
+          TWILL_REQUIRE_CHEATSHEET: 1
         run: |
           tools/make-knulli-zip.sh
           tools/make-muos-app.sh
@@ -128,6 +159,11 @@ jobs:
         with:
           name: twill-trimui
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: twill-cheatsheet
+          path: cheatsheet
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,12 +172,14 @@ jobs:
         # TwillStudio-muOS.muxapp is for muOS's Archive Manager;
         # twill.zip is the name PortMaster installs it under;
         # TwillStudio.pak.zip is pak.json's release_filename, which the Pak Store downloads;
-        # TwillStudio-TrimUI.zip is for the TrimUI Brick's and Smart Pro's own menu.
+        # TwillStudio-TrimUI.zip is for the TrimUI Brick's and Smart Pro's own menu;
+        # Twill-Studio-Cheat-Sheet.pdf is the cheat sheet, also in each package.
         run: |
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
           test -s notes.md || { echo "The tag has no message: use git tag -a"; exit 1; }
           gh release create "$GITHUB_REF_NAME" TwillStudio-KNULLI.zip TwillStudio-muOS.muxapp twill.zip TwillStudio.pak.zip TwillStudio-TrimUI.zip \
+            cheatsheet/Twill-Studio-Cheat-Sheet.pdf \
             --title "Twill Studio ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
 
   # On a version tag, also updates the itch.io page (liminalkid.itch.io/twill-studio) with butler,

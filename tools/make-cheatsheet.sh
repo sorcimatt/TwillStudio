@@ -1,0 +1,55 @@
+#!/bin/sh
+# Builds the cheat sheet in build/cheatsheet from Docs/cheatsheet/cheatsheet.html: index.html with
+# fresh screenshots of the demo song (twill_screens) and its fonts, and Twill-Studio-Cheat-Sheet.pdf,
+# one US Letter landscape page printed by a headless Chrome or Chromium. The packages include the
+# PDF, and tools/make-site.sh puts the folder on the website as cheatsheet/.
+#
+#     tools/make-cheatsheet.sh [folder with twill_screens, default build/macos]
+#
+# CHROME names the browser if it isn't found (google-chrome, chromium, Chrome on a Mac); CHROME_FLAGS
+# adds to its options (CI: --no-sandbox).
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${1:-$ROOT/build/macos}
+OUT=$ROOT/build/cheatsheet
+PDF=Twill-Studio-Cheat-Sheet.pdf
+VERSION=$(sed -n 's/^project(TwillStudio VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")
+[ -n "$VERSION" ] || { echo "no version in CMakeLists.txt" >&2; exit 1; }
+[ -x "$BIN/twill_screens" ] || { echo "$BIN/twill_screens is missing: build it first (needs zlib)" >&2; exit 1; }
+
+if [ -z "${CHROME:-}" ]; then
+  for c in google-chrome google-chrome-stable chromium chromium-browser \
+           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; do
+    if command -v "$c" >/dev/null 2>&1 || [ -x "$c" ]; then CHROME=$c; break; fi
+  done
+fi
+[ -n "${CHROME:-}" ] || { echo "no Chrome or Chromium found: set CHROME" >&2; exit 1; }
+
+rm -rf "$OUT"
+mkdir -p "$OUT/screens" "$OUT/fonts"
+"$BIN/twill_screens" "$OUT/screens" >/dev/null
+F="$ROOT/third_party/fonts"
+cp "$F/barlow-condensed/BarlowCondensed-Bold.ttf" "$F/barlow-condensed/BarlowCondensed-SemiBold.ttf" \
+   "$F/inter/Inter-Regular.ttf" "$F/inter/Inter-SemiBold.ttf" "$OUT/fonts/"
+cp "$F/barlow-condensed/OFL.txt" "$OUT/fonts/LICENSE-Barlow-Condensed.txt"
+cp "$F/inter/LICENSE.txt" "$OUT/fonts/LICENSE-Inter.txt"
+cp "$ROOT/site/favicon.png" "$OUT/"
+sed -e "s/@VERSION@/$VERSION/g" -e "s#@FONTS@#fonts#g" -e "s#@FAVICON@#favicon.png#g" \
+  "$ROOT/Docs/cheatsheet/cheatsheet.html" > "$OUT/index.html"
+
+# A profile of its own, so a browser already open isn't disturbed.
+PROFILE=$(mktemp -d)
+"$CHROME" ${CHROME_FLAGS:-} --headless --disable-gpu --no-first-run --user-data-dir="$PROFILE" --no-pdf-header-footer \
+  --print-to-pdf="$OUT/$PDF" "file://$OUT/index.html" >/dev/null 2>&1 || true
+rm -rf "${PROFILE:?}"
+[ -s "$OUT/$PDF" ] || { echo "the browser made no PDF" >&2; exit 1; }
+# One page: a second means the sheet has grown too long for the paper. (Page objects are written
+# uncompressed; if none are found, the check can't tell.)
+PAGES=$(LC_ALL=C grep -a -c '/Type */Page[^s]' "$OUT/$PDF" || true)
+if [ "${PAGES:-0}" -gt 1 ]; then
+  echo "the PDF has $PAGES pages, not 1: trim the cheat sheet" >&2
+  exit 1
+elif [ "${PAGES:-0}" = 0 ]; then
+  echo "warning: couldn't count the PDF's pages" >&2
+fi
+echo "built $OUT (version $VERSION): index.html and $PDF"

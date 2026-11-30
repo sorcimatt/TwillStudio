@@ -27,6 +27,7 @@ cp "$BIN" "$GAME/twill.aarch64"  # already stripped (the toolchain links with -s
 chmod 755 "$GAME/twill.aarch64"
 
 "$ROOT/tools/copy-licenses.sh" "$GAME/licenses"
+"$ROOT/tools/copy-cheatsheet.sh" "$GAME"
 
 [ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
 [ -f "$GAME/screenshot.png" ] || echo "Note: no screenshot.png yet (packaging/portmaster/twill/); PortMaster needs one before a PR."

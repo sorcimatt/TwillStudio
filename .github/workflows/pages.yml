@@ -1,5 +1,6 @@
 # Builds the website and publishes it with GitHub Pages on every push to main: the landing page
-# (site/) and the web version of the app (play/), assembled by tools/make-site.sh. The web build's
+# (site/), the web version of the app (play/) and the cheat sheet (cheatsheet/), assembled by
+# tools/make-site.sh. The web build's
 # tests run first, under Node.
 #
 # Needs Pages switched on once, in the repository's Settings > Pages, with "GitHub Actions" as the
@@ -30,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build libsdl2-dev zlib1g-dev
 
       - name: Emscripten
         run: |
@@ -50,7 +51,17 @@ jobs:
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           node build/web/twill_tests.js
 
+      - name: Cheat sheet
+        env:
+          CHROME_FLAGS: --no-sandbox
+        run: |
+          cmake -S . -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/desktop --target twill_screens
+          tools/make-cheatsheet.sh build/desktop
+
       - name: Assemble the site
+        env:
+          TWILL_REQUIRE_CHEATSHEET: 1
         run: tools/make-site.sh
 
       - uses: actions/upload-pages-artifact@v3

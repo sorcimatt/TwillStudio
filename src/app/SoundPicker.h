@@ -19,12 +19,13 @@ struct PickerItem {
   int engine = 0;     // Dx7 (2-4) and Engine
   std::string bank;   // Dx7: the bank file (relative to the data folder), empty for a built-in one
   int patch = 0;      // Dx7: 0-31
+  SamplerMode mode = SamplerMode::Single;  // Sampler: which of the four sampler engines
 };
 
 struct PickerGroup {
   std::string label;              // "DX7: Bass", "Synth engines"
   std::vector<PickerItem> items;  // empty: the group is one choice, `action`
-  PickerItem action;              // Sampler, MIDI out, or BankFiles (opens the bank browser)
+  PickerItem action;              // MIDI out, or BankFiles (opens the bank browser)
 };
 
 // Every group, in order: DX7 categories (a known order first: Bass, Piano & Keys, Organ...; then

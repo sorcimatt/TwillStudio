@@ -154,17 +154,21 @@ class Engine {
     bool xfade_linear = false;
     bool done = false;
     float pan = 0;             // kit slot pan
+    float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
     bool live = false;         // held by a live note: released by live_note(.., 0), not a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
     float fade_per_block = 1;
     int zone = -1;             // a multisample's: its zone in the snapshot track's zones
+    int cut_left = 0;          // cut off for a new note: samples of its fade-out to go (0: not cut)
   };
 
   void apply_command(const Command& c);
-  // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block.
+  // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block. A track with a
+  // timing (SnapTrack::timing_ms) looks that much later or earlier in the song, wrapping at the loop.
   void schedule(double t0, double t1);
+  void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1);
   bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
@@ -184,6 +188,14 @@ class Engine {
   // A free voice, else the oldest released, else the oldest of all. For a macro note with the
   // synth voices all in use, one of those instead.
   Voice* any_voice(bool synth);
+  // A note cut off for a new one (a track's polyphony, the voice pool, a drum hit again) fades out
+  // over kCutSamples on its own voice, while the new note starts at once on another: no click.
+  // kCutReserve voices beyond the pool are kept for these fades, so there is one even when every
+  // voice is in use.
+  static constexpr int kCutSamples = 240;  // 5 ms
+  static constexpr int kCutReserve = 2;
+  void cut(Voice& v);
+  int max_voices_ = 1;
   int max_synth_voices_ = 0;
   // Round robins: each preset group's turn, and the zone a random one played last, per track.
   static constexpr int kSeqGroups = 32;
@@ -231,6 +243,13 @@ class Engine {
   double tick_ = 0;            // transport position, in ticks
   double anchor_tick_ = 0;     // tick_ = anchor_tick_ + (clock_ - anchor_clock_) * ticks per sample
   uint64_t anchor_clock_ = 0;
+  // For tracks played early or late: where playback last started (Play or Locate), whether the first
+  // grid block from there is still to come (an early track's notes just after the start play at once),
+  // and whether the loop has wrapped since (a late track's notes from the loop's end play after the wrap;
+  // before it, nothing from before the start plays).
+  double started_at_ = 0;
+  bool first_block_ = false;
+  bool looped_ = false;
   uint64_t clock_ = 0;         // samples rendered since start
   uint32_t rng_ = 0x2545F491;  // for note probability; fixed seed so renders repeat exactly
   std::unique_ptr<Effects> effects_;

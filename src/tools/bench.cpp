@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #include "app/App.h"
+#include "engine/Effects.h"
 #include "engine/Engine.h"
 #include "gfx/Canvas.h"
 #include "engine/PlaitsVoice.h"
@@ -84,6 +86,17 @@ int main(int argc, char** argv) {
       const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
       std::printf("  engine %2d %-18s %5.1f%%\n", e, twill::PlaitsVoice::engine_name(e), 100 * us / 2e6);
     }
+  }
+
+  // The reverb alone, clean and Lo-fi: a 256-frame block with something on its send.
+  for (int lofi = 0; lofi < 2; ++lofi) {
+    twill::Effects fx;
+    twill::MixSettings m;
+    m.reverb_lofi = lofi == 1;
+    std::vector<float> none(512, 0.0f), in(512), out(512);
+    for (int i = 0; i < 512; ++i) in[size_t(i)] = 0.3f * float((i * 7919) % 200 - 100) / 100;
+    time(lofi ? "reverb Lo-fi, 256 frames" : "reverb clean, 256 frames", 4000,
+         [&](int) { fx.process(m, 120, none.data(), none.data(), in.data(), out.data(), 256); });
   }
 
   // The engine on the demo song: 10 s of audio with reverb and delay sends on, in 256-frame blocks.

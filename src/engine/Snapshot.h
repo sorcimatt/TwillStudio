@@ -64,6 +64,7 @@ struct SnapSampler {
     float tune = 0, level = 1, pan = 0;
     int choke = 0;
     float decay = 1;
+    float send_chorus = 0, send_delay = 0, send_reverb = 0;  // added to the track's
   } kit[kKitSlots];
   void set(ParamId id, float value);  // for parameter locks
 };
@@ -99,6 +100,7 @@ struct SnapTrack {
   std::vector<SnapZone> zones;    // multi mode: the preset's zones whose samples are loaded
   float level = 0.8f, pan = 0;
   float send_chorus = 0, send_delay = 0, send_reverb = 0;
+  int timing_ms = 0;  // Track::timing_ms
   Modulator mods[kModulators];
   int midi_channel = 0;
   int midi_cc[2] = {1, 74};
@@ -112,6 +114,7 @@ struct SnapTrack {
 struct Snapshot {
   uint64_t revision = 0;  // the EditHistory revision it was built from
   float tempo = 120;
+  float bar_beats = 4;  // a bar's length in beats (the delay's longest time)
   bool midi_clock_out = false;  // 24 clocks a beat, with start and stop, while playing
   bool loop = false;
   Tick loop_start = 0, loop_end = 0;

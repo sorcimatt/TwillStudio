@@ -74,6 +74,12 @@ cache, set `EM_CACHE` to a folder you own.
 - `TWILL_VIEW=roll` starts in the piano roll.
 - `TWILL_UI_SCALE=1.5` overrides the UI scale; `TWILL_FULLSCREEN=1` uses the handheld layout on desktop.
 - `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` runs without a display or sound device.
+- `TWILL_DATA_DIR=/some/folder` keeps songs, samples and settings there instead of the usual folder.
+- `TWILL_POINTER_LOG=1` logs each mouse or touch event, its gesture, and how long the frame took.
+- `TWILL_CAPTURE=1` lets a handheld record samples. Every handheld launcher sets it: KNULLI,
+  sndstation, TrimUI and NextUI were each tested with a USB synth; PortMaster and muOS weren't.
+- A file named `screenshot.request` in the data folder makes the app save the screen to
+  `screenshots/` and remove the file.
 
 ## Tests
 
@@ -107,6 +113,20 @@ GitHub's AArch64 Linux machines for every push to `main`. A version tag publishe
 4. The same workflow then pushes the web version, `twill.zip` and the pak to itch.io with butler
    (channels `web`, `portmaster`, `nextui-pak` and `trimui-stock`), when the repository has the secret
    `BUTLER_API_KEY`.
+
+## The cheat sheet
+
+`Docs/cheatsheet/cheatsheet.html` is a one-page summary of the whole app. `tools/make-cheatsheet.sh`
+builds it in `build/cheatsheet`: the page, fresh screenshots of the demo song (`twill_screens`, a
+desktop tool that needs zlib) and `Twill-Studio-Cheat-Sheet.pdf`, printed by a headless Chrome or
+Chromium on one US Letter landscape page:
+
+    cmake --build build/macos --target twill_screens
+    tools/make-cheatsheet.sh build/macos
+
+Every package includes the PDF (a warning without it, an error in CI), each release attaches it, and
+the website shows the page as `cheatsheet/`. Update its text when a change adds or alters a control or
+a setting it lists; the screenshots update themselves.
 
 ## The website
 

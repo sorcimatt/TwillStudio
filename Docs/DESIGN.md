@@ -529,6 +529,63 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   random; free 0.05–20 Hz or synced 4 bars to 1/16), velocity and key tracking, each to pitch
   (±24 semitones) or a continuous sound setting, with a signed depth.
   Order of application: track setting, then automation lane, then the note's lock, then modulators.
+- *As built (0.8.1):* **sound presets and kits.** The sound view's second and third rows ("Load a sound
+  preset" and "Save as a sound preset", or "Load a kit" and "Save the kit"; Multi mode's preset row is
+  "Library preset", so the two aren't confused), keep a track's whole sound (copy_sound(): the instrument, engine or sampler settings, kit
+  slots, filter, drive, envelope, modulators and voices; not the mix, name, colour or MIDI) in the
+  data folder's `sounds/` (`.twillsound`), or for a kit track `kits/` (`.twillkit`). The file is a
+  project file holding one track, so it is read and written by the song code and keeps every
+  setting. Loading is one undoable edit and plays a note; the list stays open to try the next. A
+  kit's list starts with the factory kit (this replaced the "Load the factory kit" row). A track
+  still called "Track N" takes the preset's name. Saving over a different preset asks first.
+- *As built (after 0.8.1):* the sampler's four modes are four entries of the **Engine** row, after the
+  synth engines: **Sampler** (Single), **Slicer**, **Drum kit** and **Multisampler**, each with its own
+  heading ("ENGINE 25".."ENGINE 28" and its name) over its picture; the Mode row is gone. Underneath
+  it is still one instrument with one set of sampler settings and `SamplerMode` (the file is
+  unchanged), so stepping between them keeps the sample, the pads and the preset. Choosing Drum kit
+  on a track whose pads are all empty loads the factory kit (one undoable edit with the change).
+  Pads too short for a number and two lines of name (a 640x480 screen) show only the name; empty pads
+  keep their number. A rule under "Save as a sound preset" / "Save the kit" ends the top group of rows.
+- *As built (after 0.8.1):* each kit pad has its own **Slot reverb**, **Slot delay** and **Slot chorus**
+  sends (0-100%, track chunk version 12), added to the track's sends (capped at 100%) for that drum's
+  voices only: a snare to the reverb with the kick dry. They're kept in kits and sound presets; not
+  automatable or modulated (sixteen pads' worth would crowd those lists).
+- *As built (after 0.8.1):* **Delay time** runs from 1/32 to a bar: 1/32, 1/16, 1/8 T, 1/8, 1/8 dotted,
+  1/4, 1/4 dotted, 1/2, 1 bar (a bar from the time signature: 3 beats in 3/4). PROJ version 9; older
+  songs' settings and lanes are moved onto the same times when loaded. The ring is 8 s, a bar of 4/4
+  down to 30 BPM; a longer bar is held to it. It is no longer cleared when the delay sleeps (its
+  content is below -140 dB, and clearing 4.6 MB would hold up the audio thread).
+- *As built (after 0.8.1):* the delay's first echo is in the centre; from the second the echoes
+  ping-pong (left first) as far apart as **Delay width** says (Mix effects panel and automation
+  lanes; 0% all in the centre, 100% hard left and right; 70% for a new song, 100% for songs from
+  before, PROJ version 8). Each echo is panned at constant power, so the width doesn't change how
+  loud the echoes are. The ring holds three channels (the first echo, left, right), each with the
+  same low-pass in its feedback.
+- *As built (after 0.8.1):* the reverb keeps its tail in floats (engine/SendReverb.h, the same
+  design with its delay memory's format as a template parameter), so it fades smoothly; the
+  original kept it at 12 bits, which turned the tail grainy from about 1.5 s and cut it off at about
+  3.3 s (default size). **Reverb type** in the Mix's effects panel: *Clean* (the default, and what
+  songs from before load as) or *Lo-fi* (the 12-bit original). PROJ version 7. Switching starts the
+  other one empty. The clean tail sleeps later (about 9 s after a sound at the default size); on the
+  Mac it costs a little less than the 12-bit one (3.9 against 5.2 us a 256-frame block).
+- *As built (after 0.8.1):* a track's **Timing** (Sound page, after Voices; MIDI out tracks too):
+  -250..+250 ms, shown as "On the beat", "30 ms early" or "30 ms late". The notes stay where they
+  are; the engine looks that much ahead of (early) or behind (late) the transport for that track's
+  notes, so a slow-starting sample can land on the beat. In milliseconds rather than ticks, so it
+  stays right at any tempo. Part of the sound (kept in sound presets and kits; track chunk version
+  13). Early: a note at the point where playback starts plays at once. Looping: an early track's
+  notes just after the loop start play before the wrap, a late track's from the loop's end after
+  it; on the first pass a late track plays nothing from before the start. Notes played live and
+  automation lanes are not moved. The offset is held to half the loop's length.
+- *As built (0.8.1):* a note cut off for a new one (a track's polyphony, a one-voice sampler track,
+  a drum hit again, the engine's voice pool) fades out over 5 ms on its own voice while the new note
+  starts at once on another; the engine keeps 2 voices beyond its pool for these fades. A one-voice
+  synth keeps its voice (legato, glide); with Amp on ADSR its envelope dips to silence in at most
+  3 ms before the new attack.
+- *As built (0.8.1):* a fifth filter type, **Low + high-pass**: a low-pass into a high-pass, each
+  12 dB/octave at a Q of 0.707 (no resonance). The sound page shows **LP cutoff** (the usual cutoff)
+  and **HP cutoff** (its own setting, track chunk version 11) in place of Cutoff and Resonance; both
+  can be automated and modulated.
 - *As built (0.2.0):* each LFO has a **Phase** setting. *Each note* (the default) restarts it at
   every note-on, per voice. Otherwise there is one LFO per track that runs across notes: a free LFO
   runs from when playback starts (so a song plays the same each time) and keeps going while
@@ -583,8 +640,98 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   second. Undo brings the name back and the sample loads again.
 - A project refers to samples by path relative to its folder. **Save as bundle** copies every used
   sample into the project's `samples/` folder, so a project moves between devices as one folder.
-- Later: sampling from the device's input (the Brick Pro has a built-in mic and supports USB audio)
-  and resampling the master output.
+- **The master output at another rate** (built 2026-11-27): the engine stays at 48 kHz, and where the
+  device runs at another rate (sndstation hands over the device's own: a USB device at 44.1 kHz) the
+  output callback converts it with `engine/Resampler`, a 32-tap Kaiser-windowed sinc whose cutoff
+  sits below the lower Nyquist, so pitch and tempo hold and nothing folds back. The rate is checked
+  each block, so a device that moves to another rate is followed. SDL's platforms never need it (SDL
+  converts). Monitoring a recording follows the same ratio.
+
+#### Recording samples (designed 2026-11-26; built for desktops the same day)
+
+Recording a one-shot from the device's microphone or a USB input, into a sampler track or a kit
+slot. Desktop and handhelds; not the browser. Waiting on the Brick Pro: under its beta KNULLI the
+mic records through raw ALSA (16-bit; one mic, on the left channel), but PipeWire's capture node
+fails to start ("invalid rate setting") and keeps the device, so nothing can record through it.
+The plan is to wait for KNULLI's official Brick Pro release, and sndstation's equivalent.
+*As built (2026-11-26):* on desktops; handhelds offer it only with `TWILL_CAPTURE=1` set, which
+every handheld launcher does (KNULLI, sndstation, TrimUI and NextUI tested; PortMaster and muOS
+on from 2026-11-27 untested): a USB input (tested: a synth with USB audio,
+on the Brick Pro and the RG28XX) records through the default (PipeWire's default source on KNULLI,
+ALSA's on sndstation, which follows a USB card), though the Brick Pro's own mic still can't; never
+in the browser. `app/Recorder` holds the recording itself (meter,
+listening with 50 ms kept from before the sound, the 30 s limit, trimming, normalizing, the WAV),
+apart from the screen, so the tests drive it directly.
+
+- **Where:** a **Record** row under **Sample** (Single and Slices modes) and under **Slot sample**
+  (Kit: "Record into slot"). A on it opens the recorder, which replaces the settings list the way
+  the browser does. The row is there only when the platform can record (from its default at least).
+- **The recorder** has three states, each with the input's meter on the left and the waveform on
+  the right:
+
+  ```
+  READY                          RECORDING  0:02.4               KEEP?  0:01.8
+  Input   Built-in mic           ●  ▁▂▅▇▅▃▂▁▁▂▆▇▅▂             [▕▁▃▇▅▃▂▁▁▏]  trimmed: 0.12 s
+  Channel Left                                                   Normalize   On
+  Gain    ████████░░  +24 dB     meter  ▮▮▮▮▮▮▯▯                 Name        Kick rec 1
+  Start   When sound starts
+  meter   ▮▮▮▯▯▯▯▯
+  A record   B back              A stop   B cancel               A keep   Y play   B again   X discard
+  ```
+
+  - **Ready:** up/down picks a setting, left/right changes it, the meter moves live. **A** starts.
+    *Start* is "On A" or "When sound starts" (the default: armed, it begins when the input passes
+    a threshold, keeping 50 ms from before it, so a hit isn't cut). **B** goes back.
+  - **Recording:** the waveform draws as it comes, with the time; "Rec" in the top bar as for MIDI
+    recording. **A** stops, **B** cancels. It stops by itself at 30 s.
+  - **Keep?:** the take, already trimmed (silence before the sound and after it falls below
+    −50 dB goes; a 10 ms fade at the end), shown with what was cut. **Y** plays it, **A** keeps
+    it, **B** records again, **X** discards and goes back. Kept, it's saved and loaded into the
+    track (or slot) as if picked in the browser, and undo brings back the sample it replaced.
+    Start and End can be adjusted afterwards with the sampler's own rows.
+- *As built:* each state's rows end with its actions as rows too (Ready: Record, Close;
+  Listening and Recording: Record now or Stop, Cancel; Keep?: Keep, Play, Record again, Discard),
+  so a mouse or a finger can do everything; the picture is one large button (record, stop; in
+  Keep?, play). A on a setting row does the state's main job. The trims: the kept part starts
+  5 ms before the first sample 30 dB under the peak, and ends 10 ms after the last one above both
+  50 dB under the peak and two and a half times the noise before the sound.
+- **Settings:** *Input* lists the system's capture devices (built-in mic, USB mics and
+  interfaces); *as built*, always shown, starting with "Default" (the system's own choice); *Channel*: Left, Right, a mono mix (an
+  interface's inputs by number) or *Stereo* (the first two channels, a stereo take; *as built*); *Gain*: the device's own input gain where the platform has one
+  (the Brick's mic preamp clips loud sounds at full gain), otherwise digital. *As built:* digital
+only, −12 to +36 dB. Input, channel and
+  gain are app settings, kept per device (a USB input is remembered by name, and the built-in mic
+  stands in when it's unplugged); *Start* and *Normalize* too. Normalize (on by default) brings the
+  peak to −1 dBFS. *Monitor* (off by default, since a mic through speakers would howl; changeable while recording) plays the input
+  through the output as it comes in, with the channel and gain chosen; not while a take is
+  reviewed. On a handheld, the inputs listed are only those that open: under KNULLI SDL lists the
+  ALSA cards, which PipeWire holds, so only "Default" (through PipeWire, whose default source is a
+  USB input when one is plugged in) is there; an input remembered that won't open falls back to it.
+- **Saved as** `samples/Recorded/<track name> rec <n>.wav`, 16-bit mono (or stereo), next to the
+  factory samples in the browser: at 48 kHz through SDL (which converts), at the card's own rate on
+  sndstation (the loader converts it, as any file).
+- **The song** keeps playing or stays stopped as it was: with headphones, a take can be recorded
+  against it. Through the speakers a mic would hear them, so the recorder says so once ("If the
+  audio input is a microphone…"; it can't always tell what the default input is).
+- **The pointer:** the picture area is one large button (press: start or stop), and the rows work
+  as in the settings list.
+- **Platform, sndstation** (2026-11-27): the SDK's own input, `InputMeter` (`audioin.h`), which opens
+  the card on alsa-lib, on `hw`, in its own format, as the launcher's input meters do; inputs are
+  the cards that record, by name, USB ones first (the default). Through SDL it clicked on the Brick
+  Pro with a USB synth: SDL opens a listed input through `default:CARD=` (dsnoop, which overran),
+  and even through `plughw` the conversion overran now and then (arecord in float: 50+ jumps in
+  20 s; in 16-bit at any buffer: none). With InputMeter: none.
+- **Platform, other Linux handhelds** (2026-11-27): an input chosen by name is read from the card
+  itself by `AlsaCapture` (alsa-lib loaded with dlopen; the card's `hw` device, its own format of
+  S16/S32/S24, 256-frame periods in a 16-period buffer, a real-time thread), as InputMeter does on
+  sndstation: through SDL a USB synth clicked on stock TrimUI firmware (36-41 jumps in 12 s).
+  SDL is the fallback when the card won't open that way (KNULLI's PipeWire may hold it), and
+  for the default input (on KNULLI, PipeWire's default source); SDL is asked for 16-bit there.
+- **Platform:** SDL's capture devices (`SDL_OpenAudioDevice` with `iscapture`), a second device
+  beside the output, read into a lock-free ring buffer the app drains each frame. Monitoring has a
+  ring of its own from the input's thread straight to the output's, kept about 1.5 blocks full by
+  reading up to 0.5% faster or slower (the two devices' clocks drift apart). On macOS the first recording may ask for microphone
+  access (for Terminal when run from it). Settings are `rec.*` lines in `settings.txt`.
 
 ## 7. Interface
 
@@ -847,6 +994,59 @@ autosave a few seconds after each change and when quitting.
   no snapshot) and counts the ticks it has played since play; each frame the app compares that, as
   heard (less the output latency), with the master's beats and nudges the tempo up to 3% to close
   the gap, so it stays in phase rather than only near the tempo. The top bar shows "Ext 123.4 BPM".
+
+### The pointer (2026-11-26)
+
+Where there is a mouse or a touch screen (the desktop and the browser), it works too, where that
+makes sense; the buttons stay the way to work, and nothing on screen or in the help mentions it. The
+platform passes on what the mouse and fingers did, in display pixels (`PointerEvent` in
+`InputState`; handheld builds pass nothing, and don't build the code that reads them, since a
+handheld's own SDL can be older). `app/Pointer` turns those into gestures: tap and double tap, drag,
+long press, wheel, and two fingers' pan and pinch. A mouse and a finger make the same gestures where
+they can, and a finger gets three times the slop. Whatever the mouse does has a touch way too, so a
+tablet or phone build could come later on the same code: a right-click or Shift-click is a shortcut,
+never the only way.
+
+A pointer moves the same cursor and selection the buttons do, so the two mix. What a drag can't
+mean anything else for happens on the press, not the release, so it answers at once (acting on the
+release felt slow: a click is down for a tenth of a second or more, and a trackpad's tap-to-click
+waits longer). A finger waits for its tap where a press might be the start of a scroll.
+
+- **Top bar:** a view's name shows it; the transport starts and stops.
+- **Panels:** a press selects a row; a press on the selected row does its job (A) from a mouse, a
+  tap from a finger; a click on a selected value row steps it (Shift: the other way). A drag across
+  a row changes its value, up and down goes through the rows, as does the wheel. A press off the
+  panel, or a right-click, puts it away (B). A double click whose first click opened another panel
+  doesn't act on the new one. The quit menu and notices take presses.
+- **Piano roll:** a press on an empty cell adds a note (a finger: its tap), and dragging on draws
+  its length; a press on a note selects it (Shift: in or out of the selection); dragging a note
+  moves it (with the selection), dragging its right end changes its length; a double click or a
+  right-click deletes. Shift or the right button dragged over empty cells selects an area (a
+  finger: a long press, then a drag; a finger's plain drag scrolls). A key sounds while it's held (as a MIDI keyboard's
+  key does, playing or not), sliding from key to key; the ruler moves the cursor (and, while playing,
+  playback), and the lane strip takes a press or a drag for velocity or a setting's
+  points (right-click: removes one). The wheel scrolls (Shift: across), as do two fingers; a pinch
+  changes the grid. A press or drag is one undo step.
+- **Arrangement:** a press on a clip selects it, on a header selects the track, on the ruler moves
+  the cursor (and, while playing, playback); a press on an empty bar makes a one-bar clip (a finger:
+  its tap), and dragging on makes it longer. Dragging a clip moves it along its track, a bar at a
+  time, as far as there's room; dragging its right end changes its length. A double click opens a
+  clip in the roll, or a header's track settings. A right-click (a finger: a long press) opens a
+  clip's menu (open, length, duplicate, copy, delete), the track's settings, or on an empty bar a
+  menu with New clip, Paste clip and the main menu: that menu is how a finger deletes. A finger's
+  drag elsewhere scrolls, as do the wheel (Shift: along the bars) and two fingers; a pinch zooms.
+  Clips don't move between tracks yet (a clip belongs to its track).
+- **Mixer:** a press on a slider sets it there and a drag goes on setting it (the level upright,
+  the rest across; a centred one catches at the middle); a double click or a right-click puts it
+  back to its default (B); a press on M or S switches it; the wheel nudges the slider under it
+  (Shift: more). The mixer doesn't scroll, so a finger acts on its press too.
+- **Sound view:** the settings work as a panel's rows do (a press selects; a press on the selected
+  row does its job, a click steps its value, a drag across changes it), and a press or drag on a
+  setting's bar sets it there; a right-click or a double click resets it (B). The wheel over a bar
+  changes it, elsewhere goes through the list. A press on the picture plays the sound (Y); on a
+  kit, it selects that pad and plays it. In the file browser (and the plugin list) a press selects
+  (an audio file is heard too) and a press on the selection opens or picks it (a finger: its tap);
+  a press on the folder's name goes up a folder; a right-click or a long press puts it away.
 
 ## 8. Project model
 

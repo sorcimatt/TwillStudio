@@ -24,6 +24,7 @@ cp "$PKG/launch.sh" "$PKG/README.md" "$STAGE/"
 cp "$BIN" "$STAGE/twill.aarch64"  # already stripped (the toolchain links with -s)
 chmod 755 "$STAGE/launch.sh" "$STAGE/twill.aarch64"
 "$ROOT/tools/copy-licenses.sh" "$STAGE/licenses"
+"$ROOT/tools/copy-cheatsheet.sh" "$STAGE"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
 
 mkdir -p "$(dirname "$OUT")"

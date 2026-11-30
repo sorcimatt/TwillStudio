@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assembles the website (GitHub Pages) in build/site: the landing page from site/, the fonts and the
-# logo images, and the web build as play/. Build the web version first (BUILDING.md).
+# logo images, the web build as play/ and the cheat sheet (tools/make-cheatsheet.sh) as cheatsheet/. Build the web version first (BUILDING.md).
 #
 #     tools/make-site.sh [web build folder, default build/web]
 #     cd build/site && python3 -m http.server 8000     # then open http://localhost:8000/
@@ -43,6 +43,16 @@ sed -E -e "s/@TWILL_BUILD@/$BUILD/" \
 grep -q "\"$BUILD\"" "$OUT/play/index.html" && grep -q "twill.js?v=$BUILD" "$OUT/play/index.html" \
   || { echo "could not stamp the build into play/index.html" >&2; exit 1; }
 cp "$WEB/twill.js" "$WEB/twill.wasm" "$OUT/play/"
+
+# The cheat sheet (tools/make-cheatsheet.sh): the page and its PDF.
+if [ -f "$ROOT/build/cheatsheet/index.html" ]; then
+  cp -R "$ROOT/build/cheatsheet" "$OUT/cheatsheet"
+elif [ "${TWILL_REQUIRE_CHEATSHEET:-0}" = 1 ]; then
+  echo "build/cheatsheet is missing: run tools/make-cheatsheet.sh first" >&2
+  exit 1
+else
+  echo "warning: no cheat sheet (tools/make-cheatsheet.sh); the site's links to it will be broken" >&2
+fi
 
 touch "$OUT/.nojekyll"  # serve the files as they are
 echo "built $OUT (version $VERSION, build $BUILD)"

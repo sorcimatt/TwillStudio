@@ -28,6 +28,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   auto s = std::make_unique<Snapshot>();
   s->revision = revision;
   s->tempo = p.tempo;
+  s->bar_beats = float(p.time_sig_num) * 4.0f / float(std::max(1, p.time_sig_den));
   s->midi_clock_out = p.midi_clock == MidiClock::Send;
   s->loop = p.loop && p.loop_end > p.loop_start;
   s->loop_start = p.loop_start;
@@ -77,8 +78,9 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.sampler.slices = sm.slices;
     st.sampler.slice_transients = sm.slice_transients;
     for (int k = 0; k < kKitSlots; ++k)
-      st.sampler.kit[k] = SnapSampler::Slot{sm.kit[k].tune, sm.kit[k].level, sm.kit[k].pan, sm.kit[k].choke,
-                                           sm.kit[k].decay};
+      st.sampler.kit[k] = SnapSampler::Slot{sm.kit[k].tune,        sm.kit[k].level,      sm.kit[k].pan,
+                                           sm.kit[k].choke,       sm.kit[k].decay,      sm.kit[k].send_chorus,
+                                           sm.kit[k].send_delay,  sm.kit[k].send_reverb};
     if (samples && t.instrument == InstrumentType::Sampler) {
       if (!sm.sample.empty()) st.sample = samples(sm.sample);
       if (st.sample && sm.mode == SamplerMode::Slice && sm.slice_transients)
@@ -127,6 +129,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.send_chorus = t.send_chorus;
     st.send_delay = t.send_delay;
     st.send_reverb = t.send_reverb;
+    st.timing_ms = t.timing_ms;
     for (int m = 0; m < kModulators; ++m) st.mods[m] = t.mods[m];
     st.midi_channel = t.midi_channel;
     st.midi_cc[0] = t.midi_cc[0];

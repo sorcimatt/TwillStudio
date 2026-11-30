@@ -5,6 +5,7 @@
 #include <map>
 
 #include "app/App.h"
+#include "app/FactorySounds.h"
 #include "engine/PlaitsVoice.h"
 #include "model/FmBank.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks
@@ -89,9 +90,20 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
   }
   groups.push_back(std::move(engines));
 
+  // The sampler's four engines (since 0.9.0 each is an entry of the Engine row).
   PickerGroup sampler;
   sampler.label = "Sampler: drums, samples";
-  sampler.action.kind = PickerItem::Kind::Sampler;
+  const std::pair<SamplerMode, const char*> modes[] = {{SamplerMode::Kit, "Drum kit"},
+                                                       {SamplerMode::Single, "Sampler"},
+                                                       {SamplerMode::Slice, "Slicer"},
+                                                       {SamplerMode::Multi, "Multisampler"}};
+  for (const auto& [mode, label] : modes) {
+    PickerItem it;
+    it.kind = PickerItem::Kind::Sampler;
+    it.label = label;
+    it.mode = mode;
+    sampler.items.push_back(it);
+  }
   groups.push_back(std::move(sampler));
   PickerGroup midi;
   midi.label = "MIDI out: an external synth";
@@ -116,7 +128,14 @@ void apply_picker_item(Track& t, const PickerItem& item) {
       t.instrument = InstrumentType::Macro;
       t.macro.engine = item.engine;
       break;
-    case PickerItem::Kind::Sampler: t.instrument = InstrumentType::Sampler; break;
+    case PickerItem::Kind::Sampler:
+      t.instrument = InstrumentType::Sampler;
+      t.sampler.mode = item.mode;
+      // A drum kit with no drums yet starts as the factory kit, as on the Engine row.
+      if (t.sampler.mode == SamplerMode::Kit &&
+          std::all_of(std::begin(t.sampler.kit), std::end(t.sampler.kit), [](const KitSlot& k) { return k.sample.empty(); }))
+        load_factory_kit(t.sampler);
+      break;
     case PickerItem::Kind::MidiOut: t.instrument = InstrumentType::MidiOut; break;
     case PickerItem::Kind::BankFiles: break;
   }
@@ -127,13 +146,19 @@ void find_in_picker(const std::vector<PickerGroup>& groups, const Track& t, int&
   for (int g = 0; g < int(groups.size()); ++g) {
     const PickerGroup& pg = groups[size_t(g)];
     if (pg.items.empty()) {
-      if ((pg.action.kind == PickerItem::Kind::Sampler && t.instrument == InstrumentType::Sampler) ||
-          (pg.action.kind == PickerItem::Kind::MidiOut && t.instrument == InstrumentType::MidiOut))
-        group = g;
+      if (pg.action.kind == PickerItem::Kind::MidiOut && t.instrument == InstrumentType::MidiOut) group = g;
       continue;
     }
     for (int i = 0; i < int(pg.items.size()); ++i) {
       const PickerItem& it = pg.items[size_t(i)];
+      if (it.kind == PickerItem::Kind::Sampler) {
+        if (t.instrument == InstrumentType::Sampler && t.sampler.mode == it.mode) {
+          group = g;
+          item = i;
+          return;
+        }
+        continue;
+      }
       if (t.instrument != InstrumentType::Macro) break;
       const bool match = it.kind == PickerItem::Kind::Dx7
                              ? t.macro.engine >= 2 && t.macro.engine <= 4 && fm_patch_index(t) == it.patch &&

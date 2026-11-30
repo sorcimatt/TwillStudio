@@ -91,6 +91,14 @@ def files():
     ]
     for name in sorted(os.listdir(lic)):
         out.append((f"usr/share/doc/{PKG}/licenses/{name}", os.path.join(lic, name), 0o644))
+    # The cheat sheet (tools/make-cheatsheet.sh), when it has been built.
+    pdf = os.path.join(ROOT, "build", "cheatsheet", "Twill-Studio-Cheat-Sheet.pdf")
+    if os.path.exists(pdf):
+        out.append((f"usr/share/doc/{PKG}/Twill-Studio-Cheat-Sheet.pdf", pdf, 0o644))
+    elif os.environ.get("TWILL_REQUIRE_CHEATSHEET") == "1":
+        sys.exit(f"{pdf} is missing: run tools/make-cheatsheet.sh first")
+    else:
+        print("warning: no cheat sheet PDF (tools/make-cheatsheet.sh); packaging without it", file=sys.stderr)
     return out
 
 

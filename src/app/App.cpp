@@ -82,8 +82,18 @@ bool App::start() {
 
 bool App::open_audio() {
   // Low asks for 256 frames, which a handheld's platform raises to its 512 minimum.
+  // Where the device runs at another rate (sndstation hands over the device's own), the engine's
+  // 48 kHz is converted on the way out, so the music keeps its pitch. The rate is looked at each
+  // block: a device can move to another (the platform pauses it for that).
   const bool ok = p_.audio_open(Engine::kSampleRate, safe_audio() ? 1024 : 256, [](void* user, float* out, int frames) {
-    static_cast<App*>(user)->engine_->render(out, frames);
+    App* app = static_cast<App*>(user);
+    const int rate = app->p_.audio_info().sample_rate;
+    if (rate <= 0 || rate == Engine::kSampleRate) {
+      app->engine_->render(out, frames);
+      return;
+    }
+    if (app->out_rs_.out_rate() != rate) app->out_rs_.reset(Engine::kSampleRate, rate);
+    app->out_rs_.process(out, frames, [](void* u, float* buf, int n) { static_cast<App*>(u)->engine_->render(buf, n); }, app);
   }, this);
   AudioInfo ai = p_.audio_info();
   if (p_.system_sets_audio_buffer())
@@ -92,8 +102,11 @@ bool App::open_audio() {
   else
     p_.log("audio %s: %d Hz, %d frames per block (%s buffer%s)", ok ? "open" : "FAILED", ai.sample_rate,
            ai.block_frames, safe_audio() ? "Safe" : "Low", audio_pref_ < 0 ? ", this system's default" : "");
-  if (ok && ai.sample_rate != Engine::kSampleRate)
-    p_.log("warning: device runs at %d Hz; pitch will be off until resampling exists", ai.sample_rate);
+  if (ok && ai.sample_rate > 0 && ai.sample_rate != Engine::kSampleRate)
+    p_.log("audio: the device runs at %d Hz; the engine's %d Hz is converted to it", ai.sample_rate, Engine::kSampleRate);
+  // Without an output nothing plays, and Start would seem broken: said on screen, not only in the log.
+  audio_ok_ = ok;
+  if (!ok) message(kNoSoundMessage, 8);
   // MIDI out leaves when the audio around it reaches the speaker: about two blocks after rendering
   // (plus the master limiter's look-ahead).
   output_latency_ = 2 * ai.block_frames + Engine::kOutputDelay;
@@ -205,6 +218,8 @@ void App::step_view(int by) {
 
 void App::show(View v) {
   if (v == view_) return;
+  if (view_ == View::PianoRoll) roll_->let_go();  // a key held down with the pointer
+  if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
   close_inspector();
   invalidate_all();
@@ -487,7 +502,7 @@ void App::open_track_settings(int track) { arrangement_->open_track_settings(tra
 
 void App::message(const std::string& text, int seconds) {
   message_ = text;
-  message_until_us_ = p_.micros() + uint64_t(seconds) * 1000000;
+  message_until_us_ = p_.micros() + uint64_t(std::max(1, seconds)) * 1000000;
   invalidate(hint_bar_);
 }
 
@@ -505,6 +520,93 @@ std::string file_safe(const std::string& name) {
   return out.empty() ? std::string("Untitled") : out;
 }
 }  // namespace
+
+namespace {
+// A track still has the name it was made with ("Track 5"), not one chosen for it.
+bool default_track_name(const std::string& name) {
+  if (name.empty()) return true;
+  if (name.rfind("Track ", 0) != 0 || name.size() == 6) return false;
+  for (size_t i = 6; i < name.size(); ++i)
+    if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+  return true;
+}
+}  // namespace
+
+void App::open_sound_presets(int track) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  const bool kit = is_kit(project_.tracks[size_t(track)]);
+  const char* folder = kit ? kKitsFolder : kSoundsFolder;
+  const std::string ext = kit ? ".twillkit" : ".twillsound";
+  std::vector<InspectorField> list;
+  auto none = [] { return std::string(""); };
+  if (kit) {
+    list.push_back({"Factory kit", none, nullptr, [this, track] {
+                      Track t = factory_kit_track();
+                      load_sound_preset(track, t, "Factory kit");
+                    }});
+  }
+  std::vector<Platform::DirEntry> entries;
+  p_.list_dir(folder, entries);
+  for (const auto& e : entries) {
+    if (e.is_dir || e.name.size() <= ext.size() || e.name.compare(e.name.size() - ext.size(), ext.size(), ext) != 0) continue;
+    const std::string name = e.name.substr(0, e.name.size() - ext.size());
+    const std::string path = std::string(folder) + "/" + e.name;
+    list.push_back({name, none, nullptr, [this, track, name, path] {
+                      std::vector<uint8_t> bytes;
+                      Track t;
+                      std::string error;
+                      if (!p_.read_file(path.c_str(), bytes) || !load_sound(bytes.data(), bytes.size(), t, error)) {
+                        message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
+                        return;
+                      }
+                      load_sound_preset(track, t, name);
+                    }});
+  }
+  if (list.empty())
+    list.push_back({kit ? "No saved kits yet" : "No saved sound presets yet", none, nullptr});
+  open_inspector(kit ? "Load a kit" : "Load a sound preset", std::move(list));
+}
+
+void App::load_sound_preset(int track, const Track& sound, const std::string& name) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  Track t = project_.tracks[size_t(track)];
+  copy_sound(sound, t);
+  if (default_track_name(t.name)) t.name = name;  // a name chosen for the track stays
+  if (!(t == project_.tracks[size_t(track)])) history_.change_track(track, t);
+  message("Loaded \"" + name + "\"");
+  listen(track);
+}
+
+void App::save_sound_preset(int track) {
+  if (track < 0 || track >= int(project_.tracks.size()) || !has_sound_preset(project_.tracks[size_t(track)])) return;
+  close_inspector();
+  name_edit_ = true;
+  name_sound_ = true;
+  name_track_ = track;
+  name_draft_ = project_.tracks[size_t(track)].name;
+  name_cursor_ = int(name_draft_.size());
+  invalidate_all();
+}
+
+bool App::write_sound_preset(int track, const std::string& name) {
+  const Track& t = project_.tracks[size_t(track)];
+  const bool kit = is_kit(t);
+  const char* folder = kit ? kKitsFolder : kSoundsFolder;
+  const std::string path = std::string(folder) + "/" + file_safe(name) + (kit ? ".twillkit" : ".twillsound");
+  std::vector<uint8_t> existing;
+  const std::vector<uint8_t> bytes = save_sound(t, name);
+  if (p_.read_file(path.c_str(), existing) && existing != bytes &&
+      !confirm_twice("overwrite preset", std::string("There's already a ") + (kit ? "kit" : "sound preset") + " called \"" + name +
+                                             "\": press A again to replace it"))
+    return false;
+  p_.make_dir(folder);
+  if (!p_.write_file(path.c_str(), bytes)) {
+    message("Couldn't save " + path);
+    return false;
+  }
+  message(std::string("Saved the ") + (kit ? "kit" : "sound preset") + " \"" + name + "\"");
+  return true;
+}
 
 void App::open_about() {
   auto row = [](const char* label, std::string value) {
@@ -649,6 +751,7 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
   fields.push_back({"Name", [this] { return project_.name; }, nullptr, [this] {
                       close_inspector();
                       name_edit_ = true;
+                      name_sound_ = false;
                       name_track_ = -1;
                       name_draft_ = project_.name;
                       name_cursor_ = int(name_draft_.size());
@@ -721,6 +824,13 @@ std::string App::render_midi_file() {
 }
 
 // MIDI: recording from a keyboard, the clock, and the devices connected.
+void App::add_output_boost_field(std::vector<InspectorField>& fields) {
+  // Louder playback on a device that plays quietly; renders stay as mixed.
+  fields.push_back({"Output boost",
+                    [this] { return boost_db_ ? "+" + std::to_string(boost_db_) + " dB" : std::string("Off"); },
+                    [this](int step, bool) { set_output_boost_db(boost_db_ + 3 * step); }});
+}
+
 void App::add_midi_fields(std::vector<InspectorField>& fields) {
   // While on and playing, notes from a MIDI keyboard are recorded into the open clip ("Rec" on top).
   fields.push_back({"Record from MIDI", [this] { return std::string(recording_ ? "On" : "Off"); },
@@ -943,6 +1053,9 @@ void App::handle_midi() {
   const Tick q = kTicksPerQuarter / 4;  // recorded notes snap to 1/16
   const Track* cur = track_ < int(project_.tracks.size()) ? &project_.tracks[size_t(track_)] : nullptr;
   const bool to_midi_out = cur && cur->instrument == InstrumentType::MidiOut;
+  // While a sample is being recorded, the keys are for the instrument being sampled (a USB synth is
+  // often its MIDI input too): not played on the track, nor recorded into its clip.
+  const bool sampling = view_ == View::Instrument && instrument_->recorder_open();
   for (MidiMessage m : in) {
     // Clock, start, continue, stop and song position: followed if the project says so.
     if (m.status >= 0xF8 || m.status == 0xF2) {
@@ -960,6 +1073,7 @@ void App::handle_midi() {
       if (a.kind != ClockFollower::Action::None) invalidate(top_bar_);
       continue;
     }
+    if (m.is_note_on() && sampling) continue;
     if (m.is_note_on()) {
       if (to_midi_out) {
         // A MIDI Out track: the note goes on to its channel, but not back to the device it came
@@ -1066,7 +1180,12 @@ void App::handle_name_edit() {
       std::string name = name_draft_;
       while (!name.empty() && name.back() == ' ') name.pop_back();
       while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-      if (!name.empty() && track) {
+      if (!name.empty() && track && name_sound_) {
+        if (!write_sound_preset(name_track_, name)) {
+          invalidate_all();
+          return;  // asked before replacing one: the editor stays open
+        }
+      } else if (!name.empty() && track) {
         Track t = project_.tracks[size_t(name_track_)];
         if (t.name != name) {
           t.name = name;
@@ -1080,7 +1199,8 @@ void App::handle_name_edit() {
       }
     }
     name_edit_ = false;
-    if (track) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
+    if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
+    name_sound_ = false;
   }
   invalidate_all();
 }
@@ -1117,6 +1237,7 @@ void App::edit_track_name(int track) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   close_inspector();
   name_edit_ = true;
+  name_sound_ = false;
   name_track_ = track;
   name_draft_ = project_.tracks[size_t(track)].name;
   name_cursor_ = int(name_draft_.size());
@@ -1126,7 +1247,8 @@ void App::edit_track_name(int track) {
 void App::draw_name_edit(Canvas& c) {
   const Rect r = inspector_rect_;
   const bool track = name_track_ >= 0;
-  draw_panel_frame(c, track ? "TRACK NAME" : "PROJECT NAME");
+  const bool kit = name_sound_ && name_track_ < int(project_.tracks.size()) && is_kit(project_.tracks[size_t(name_track_)]);
+  draw_panel_frame(c, name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const Font& big = Font::get(FontFace::SemiBold, u(20));
   const Font& faint = Font::get(FontFace::Regular, u(14));
@@ -1205,6 +1327,8 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line == "quickstart=seen") quick_start_seen_ = true;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
+    const size_t eq = line.find('=');
+    if (line.rfind("rec.", 0) == 0 && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
 }
@@ -1215,7 +1339,31 @@ void App::save_settings() {
                            (audio_pref_ < 0 ? "" : audio_pref_ ? "audio=safe\n" : "audio=low\n") +
                            (boost_db_ ? "boost=" + std::to_string(boost_db_) + "\n" : std::string()) +
                            (quick_start_seen_ ? "quickstart=seen\n" : "");
-  p_.write_file(kSettingsName, std::vector<uint8_t>(text.begin(), text.end()));
+  std::string more;
+  for (const auto& kv : settings_more_) more += kv.first + "=" + kv.second + "\n";
+  const std::string all = text + more;
+  p_.write_file(kSettingsName, std::vector<uint8_t>(all.begin(), all.end()));
+}
+
+std::string App::setting(const std::string& key) const {
+  auto it = settings_more_.find(key);
+  return it == settings_more_.end() ? std::string() : it->second;
+}
+
+void App::set_setting(const std::string& key, const std::string& value) {
+  if (setting(key) == value) return;
+  // One line each: no line breaks in a value.
+  std::string v = value;
+  for (char& c : v)
+    if (c == '\n' || c == '\r') c = ' ';
+  settings_more_[key] = v;
+  save_settings();
+}
+
+void App::set_sampling(bool on) {
+  if (on == sampling_) return;
+  sampling_ = on;
+  invalidate(top_bar_);
 }
 
 void App::set_output_boost_db(int db) {
@@ -1251,13 +1399,21 @@ void App::set_dark_mode(bool on) {
 
 // --- Sounds ---------------------------------------------------------------------------------
 
+// The Engine row's list: the synth engines, then the sampler's four modes as engines of their own
+// (one set of sampler settings underneath, so stepping between them keeps the sample and the pads),
+// then MIDI out and, where the platform hosts any, Plugin.
+namespace {
+constexpr int kFirstSampler = PlaitsVoice::kNumEngines;
+constexpr int kMidiOutSound = kFirstSampler + 4;
+}  // namespace
+
 int App::sound_index(const Track& t) {
   switch (t.instrument) {
     case InstrumentType::Macro: return t.macro.engine;
-    case InstrumentType::Sampler: return PlaitsVoice::kNumEngines;
-    case InstrumentType::MidiOut: return PlaitsVoice::kNumEngines + 1;
+    case InstrumentType::Sampler: return kFirstSampler + std::min(3, int(t.sampler.mode));
+    case InstrumentType::MidiOut: return kMidiOutSound;
 #if TWILL_PLUGINS
-    case InstrumentType::Plugin: return PlaitsVoice::kNumEngines + 2;
+    case InstrumentType::Plugin: return kMidiOutSound + 1;
 #endif
   }
   return 0;
@@ -1266,7 +1422,14 @@ int App::sound_index(const Track& t) {
 const char* App::sound_name(const Track& t) {
   switch (t.instrument) {
     case InstrumentType::Macro: return PlaitsVoice::engine_name(t.macro.engine);
-    case InstrumentType::Sampler: return "Sampler";
+    case InstrumentType::Sampler:
+      switch (t.sampler.mode) {
+        case SamplerMode::Single: return "Sampler";
+        case SamplerMode::Slice: return "Slicer";
+        case SamplerMode::Kit: return "Drum kit";
+        case SamplerMode::Multi: return "Multisampler";
+      }
+      return "Sampler";
     case InstrumentType::MidiOut: return "MIDI out";
 #if TWILL_PLUGINS
     case InstrumentType::Plugin: return "Plugin";
@@ -1295,7 +1458,7 @@ int App::next_sound(int from, int step) const {
 #if TWILL_PLUGINS
   int i = (from + step + kNumSounds) % kNumSounds;
   // Plugin only where the platform hosts any: passed over otherwise.
-  if (i == PlaitsVoice::kNumEngines + 2 && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
+  if (i == kMidiOutSound + 1 && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
   return i;
 #else
   return (from + step + kNumSounds) % kNumSounds;
@@ -1321,17 +1484,26 @@ void App::step_sound(int track, int step) {
   // its last engine going forward, from its first going back.
   const int from = plays_fm_bank_file(t) ? (step > 0 ? 4 : 2) : sound_index(t);
   const int i = next_sound(from, step);
-  if (i < PlaitsVoice::kNumEngines) {
+  if (i < kFirstSampler) {
     t.instrument = InstrumentType::Macro;
     t.macro.engine = i;
+  } else if (i < kMidiOutSound) {
+    t.instrument = InstrumentType::Sampler;
+    t.sampler.mode = SamplerMode(i - kFirstSampler);
+    // A drum kit with no drums yet starts as the factory kit: sixteen silent pads say nothing.
+    if (t.sampler.mode == SamplerMode::Kit &&
+        std::all_of(std::begin(t.sampler.kit), std::end(t.sampler.kit), [](const KitSlot& k) { return k.sample.empty(); }))
+      load_factory_kit(t.sampler);
   } else {
-    t.instrument = i == PlaitsVoice::kNumEngines ? InstrumentType::Sampler : InstrumentType::MidiOut;
+    t.instrument = InstrumentType::MidiOut;
 #if TWILL_PLUGINS
-    if (i == PlaitsVoice::kNumEngines + 2) t.instrument = InstrumentType::Plugin;
+    if (i == kMidiOutSound + 1) t.instrument = InstrumentType::Plugin;
 #endif
   }
   history_.change_track(track, t);
-  if (t.instrument != InstrumentType::MidiOut) audition(track, 60);
+  if (t.instrument == InstrumentType::MidiOut) return;
+  // A kit's first drum (the kick), else middle C.
+  audition(track, t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? kKitFirstNote : 60);
 }
 
 // --- Inspector ------------------------------------------------------------------------------
@@ -1368,15 +1540,8 @@ void App::handle_inspector() {
     close_inspector();
     return;
   }
-  const int n = int(inspector_fields_.size());
   const int dir = in.pressed_or_repeat(kUp) ? -1 : in.pressed_or_repeat(kDown) ? 1 : 0;
-  if (dir) {
-    // Headings are passed over (a panel of nothing but headings would stop after one lap).
-    for (int i = 0; i < n; ++i) {
-      inspector_sel_ = (inspector_sel_ + dir + n) % n;
-      if (!inspector_fields_[size_t(inspector_sel_)].heading) break;
-    }
-  }
+  if (dir) step_inspector(dir);
   InspectorField& field = inspector_fields_[size_t(inspector_sel_)];
   int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
   if (step && field.adjust) {
@@ -1392,10 +1557,23 @@ void App::handle_inspector() {
   if (in.pressed_or_repeat(kUp | kDown | kLeft | kRight)) invalidate_all();
 }
 
+void App::step_inspector(int dir) {
+  // Headings are passed over (a panel of nothing but headings would stop after one lap).
+  const int n = int(inspector_fields_.size());
+  for (int i = 0; i < n; ++i) {
+    inspector_sel_ = (inspector_sel_ + dir + n) % n;
+    if (!inspector_fields_[size_t(inspector_sel_)].heading) break;
+  }
+  invalidate_all();
+}
+
 // --- Frame ----------------------------------------------------------------------------------
 
 void App::handle_global() {
   const InputTracker& in = input_;
+  // A held-button edit is over once neither A nor B is held, whether or not the view saw the
+  // release (on its release frame, the view ends it itself, after acting on it).
+  if (!in.held(kA) && !in.held(kB) && !in.released(kA) && !in.released(kB)) history_.end_gesture();
   if (in.held(kMenu) && in.pressed(kStart)) {
     quit_ = true;
     return;
@@ -1420,6 +1598,9 @@ void App::handle_global() {
     return;
   }
   if (in.held(kSelect)) {
+    // Select's shortcuts (undo, copy, paste, another view) end a held-button edit: what they do
+    // is never part of it, and the view won't see that button's release while Select is down.
+    if (in.pressed(~uint32_t(kSelect))) history_.end_gesture();
     if (in.pressed(kB)) message(history_.undo() ? "Undone" : "Nothing to undo");
     if (in.pressed(kA)) message(history_.redo() ? "Redone" : "Nothing to redo");
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
@@ -1443,16 +1624,20 @@ void App::handle_global() {
     invalidate(top_bar_);
     return;
   }
-  if (in.pressed(kStart)) {
-    if (engine_->playing()) {
-      engine_->stop();
-    } else {
-      // From the arrangement: the whole song. From the roll: the clip being edited.
-      const Placement* pl = open_placement();
-      play_from(view_ == View::PianoRoll && pl ? pl->start : project_.loop_start);
-    }
-    invalidate(top_bar_);
+  if (in.pressed(kStart)) start_or_stop();
+}
+
+void App::start_or_stop() {
+  if (engine_->playing()) {
+    engine_->stop();
+  } else if (!audio_ok_) {
+    message(kNoSoundMessage, 4);
+  } else {
+    // From the arrangement: the whole song. From the roll: the clip being edited.
+    const Placement* pl = open_placement();
+    play_from(view_ == View::PianoRoll && pl ? pl->start : project_.loop_start);
   }
+  invalidate(top_bar_);
 }
 
 void App::play_from(Tick position) {
@@ -1577,6 +1762,14 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     }
   }
 
+  // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
+  pointer_.update(state.pointer, now, u(4));
+  if (quit_menu_) {
+    for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
+  } else if (app_has_buttons) {
+    handle_pointer();
+  }
+
   if (history_.revision() != last_revision_seen_) {
     last_revision_seen_ = history_.revision();
     last_edit_us_ = now;
@@ -1679,7 +1872,10 @@ void App::handle_quit_menu() {
   if (in.pressed(kB)) return close_quit_menu();
   if (in.pressed_or_repeat(kUp)) quit_sel_ = (quit_sel_ + n - 1) % n;
   if (in.pressed_or_repeat(kDown)) quit_sel_ = (quit_sel_ + 1) % n;
-  if (!in.pressed(kA)) return;
+  if (in.pressed(kA)) do_quit_item();
+}
+
+void App::do_quit_item() {
   const QuitItem::Action what = quit_items_[size_t(quit_sel_)].action;
   close_quit_menu();
   if (what == QuitItem::Back) {
@@ -1698,6 +1894,20 @@ void App::handle_quit_menu() {
   }
 }
 
+Rect App::quit_menu_rect() const {
+  const int row_h = int(u(kPanelRowH + 4));
+  const int w = std::min(size_.w - int(u(32)), int(u(260)));
+  const int h = int(u(44)) + int(quit_items_.size()) * row_h + int(u(30));
+  return Rect{(size_.w - w) / 2, (size_.h - h) / 2, w, h};
+}
+
+Rect App::quit_item_rect(int item) const {
+  if (!quit_menu_ || item < 0 || item >= int(quit_items_.size())) return Rect{};
+  const Rect r = quit_menu_rect();
+  const int row_h = int(u(kPanelRowH + 4));
+  return Rect{r.x + int(u(8)), r.y + int(u(42)) + item * row_h, r.w - int(u(16)), row_h};
+}
+
 void App::draw_quit_menu(Canvas& c) {
   // A card in the middle of the display: the app's name, a rule, the items, the selected one an ink
   // block, and the keys.
@@ -1705,9 +1915,7 @@ void App::draw_quit_menu(Canvas& c) {
   const Font& f = Font::get(FontFace::CondensedSemiBold, u(kPanelText + 2));
   const Font& kf = Font::get(FontFace::CondensedSemiBold, u(kPanelText - 1));
   const int pad = int(u(16)), row_h = int(u(kPanelRowH + 4));
-  const int w = std::min(size_.w - int(u(32)), int(u(260)));
-  const int h = int(u(44)) + int(quit_items_.size()) * row_h + int(u(30));
-  const Rect r{(size_.w - w) / 2, (size_.h - h) / 2, w, h};
+  const Rect r = quit_menu_rect();
   c.reset_clip();
   c.fill(Rect{r.x + int(u(4)), r.y + int(u(4)), r.w, r.h}, Color::rgb(0).with_alpha(60));
   c.fill(r, theme_.panel);
@@ -1860,7 +2068,9 @@ void App::draw_top_bar(Canvas& c) {
       c.fill(Rect{ix + int(u(1)), mid - half + int(u(1)), int(icon - u(2)), int(icon - u(2))}, theme_.text_secondary);
     }
   }
-  if (recording_) {
+  // The transport, for the pointer: from the triangle (or VOICES FULL) to the tempo.
+  transport_rect_ = Rect{int(x_right - u(4)), r.y, r.right() - int(x_right - u(4)), r.h};
+  if (recording_ || sampling_) {
     x_right -= gap + fb.measure("REC");
     c.text(fb, x_right, base, "REC", theme_.cursor);
     const int d = int(u(8));
@@ -1881,6 +2091,7 @@ void App::draw_top_bar(Canvas& c) {
   for (View v : {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer}) {
     const char* name = v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : "MIX";
     const float w = fb.measure(name) + u(14);
+    tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
     if (v == view_) {
       c.fill(Rect{int(x), r.y + int(u(5)), int(w), r.h - int(u(10))}, theme_.chip_active);
       c.text(fb, x + u(7), base, name, theme_.chip_active_text);
@@ -2084,6 +2295,8 @@ void App::draw_inspector(Canvas& c) {
   // at the bottom, which hints at more; arrows beside the title say which way there's more.
   const int n = int(inspector_fields_.size());
   const Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - y};
+  inspector_list_ = list;
+  inspector_row_h_ = std::max(1, row_h);
   const int visible = std::max(1, list.h / row_h);
   // A heading just above the selection comes into view with it.
   int top = inspector_sel_;

@@ -6,17 +6,14 @@
 #include <cstring>
 #include <new>
 
-#include "clouds/dsp/frame.h"
-// reverb.h uses FloatFrame from frame.h without including it; frame.h is first, above.
-#include "clouds/dsp/fx/reverb.h"
+#include "engine/SendReverb.h"
 
 namespace twill {
 
 namespace {
 constexpr float kRate = 48000;
 constexpr int kChorusFrames = 4096;      // 85 ms
-constexpr int kDelayFrames = 48000 * 2;  // 2 s
-const float kDelayBeats[] = {0.25f, 1.0f / 3, 0.5f, 0.75f, 1, 1.5f, 2};  // 1/16 ... 1/2
+constexpr int kDelayFrames = 48000 * 8;  // 8 s: a bar of 4/4 down to 30 BPM (longer ones are held to it)
 
 void shelf_or_peak(float* b, float* a, int kind, float freq, float gain_db) {
   // RBJ cookbook: kind 0 low shelf, 1 peak (Q 0.7), 2 high shelf.
@@ -44,23 +41,37 @@ void shelf_or_peak(float* b, float* a, int kind, float freq, float gain_db) {
 }
 }  // namespace
 
-void Effects::ReverbDeleter::operator()(clouds::Reverb* r) const {
-  r->~Reverb();
+struct Effects::Reverbs {
+  ReverbT<clouds::FORMAT_32_BIT> clean;
+  ReverbT<clouds::FORMAT_12_BIT> lofi;
+  float clean_mem[16384];
+  uint16_t lofi_mem[16384];
+};
+
+void Effects::ReverbsDeleter::operator()(Reverbs* r) const {
+  r->~Reverbs();
   ::operator delete(r);
 }
 
+namespace {
+template <class R, class T>
+void init_reverb(R& r, T* mem) {
+  r.Init(mem);
+  r.set_diffusion(0.625f);
+  r.set_input_gain(0.2f);
+  r.set_amount(1.0f);  // fully wet: it's a send
+}
+}  // namespace
+
 Effects::Effects()
     : chorus_buf_(size_t(kChorusFrames) * 2, 0.0f),
-      delay_buf_(size_t(kDelayFrames) * 2, 0.0f),
-      reverb_mem_(16384, 0),
+      delay_buf_(size_t(kDelayFrames) * 3, 0.0f),
       reverb_frames_(256 * 2, 0.0f) {
-  void* mem = ::operator new(sizeof(clouds::Reverb));
-  std::memset(mem, 0, sizeof(clouds::Reverb));
-  reverb_.reset(new (mem) clouds::Reverb);
-  reverb_->Init(reverb_mem_.data());
-  reverb_->set_diffusion(0.625f);
-  reverb_->set_input_gain(0.2f);
-  reverb_->set_amount(1.0f);  // fully wet: it's a send
+  void* mem = ::operator new(sizeof(Reverbs));
+  std::memset(mem, 0, sizeof(Reverbs));
+  reverbs_.reset(new (mem) Reverbs);
+  init_reverb(reverbs_->clean, reverbs_->clean_mem);
+  init_reverb(reverbs_->lofi, reverbs_->lofi_mem);
   std::fill(std::begin(lim_need_), std::end(lim_need_), 1.0f);
   std::fill(std::begin(lim_hold_), std::end(lim_hold_), 1.0f);
 }
@@ -173,7 +184,7 @@ bool silent(const float* x, int n) {
 }  // namespace
 
 void Effects::process(const MixSettings& m, float tempo, const float* chorus_in, const float* delay_in,
-                      const float* reverb_in, float* out, int n) {
+                      const float* reverb_in, float* out, int n, float bar_beats) {
   // Chorus: two taps per side, swept in opposite directions (a quarter of a cycle apart, so the
   // four sweeps are the sine and cosine of one phase and their negatives, turned sample by sample).
   {
@@ -215,17 +226,18 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
       }
     }
   }
-  // Delay: ping-pong, the time a division of the beat, smoothed so changes glide.
+  // Delay: the time a division of the beat, smoothed so changes glide. The first echo is in the
+  // centre; from the second they ping-pong, left then right, as far apart as the width says (0: all
+  // in the centre, 1: hard left and right), each panned at constant power.
   {
-    const int div = std::max(0, std::min(6, int(m.delay_time * 6 + 0.5f)));
-    const float target = std::min(float(kDelayFrames - 2), kDelayBeats[div] * 60.0f / std::max(20.0f, tempo) * kRate);
+    const float beats = delay_division_beats(delay_division(m.delay_time), bar_beats);
+    const float target = std::min(float(kDelayFrames - 2), beats * 60.0f / std::max(20.0f, tempo) * kRate);
     if (delay_time_ <= 0) delay_time_ = target;
     const float fb = m.delay_feedback * 0.9f;
     const bool in_silent = silent(delay_in, n);
     if (in_silent && delay_quiet_ > kDelayFrames) {
-      if (!delay_asleep_) {  // what's left in the ring is below -140 dB: clear it and sleep
-        std::fill(delay_buf_.begin(), delay_buf_.end(), 0.0f);
-        delay_lp_[0] = delay_lp_[1] = 0;
+      if (!delay_asleep_) {  // what's left in the ring is below -140 dB (not cleared: 4.6 MB is a while
+        delay_lp_[0] = delay_lp_[1] = delay_lp_[2] = 0;  // on the audio thread, and it can't be heard)
         delay_asleep_ = true;
       }
       delay_time_ += (target - delay_time_) * (1 - std::pow(1 - 0.0005f, float(n)));  // the glide, all at once
@@ -233,6 +245,10 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
     } else {
       delay_asleep_ = false;
       float loudest = 0;
+      const float theta = (1 - std::max(0.0f, std::min(1.0f, m.delay_width))) * 0.78539816f;
+      const float ct = std::cos(theta), st = std::sin(theta);
+      const float mid = 0.5f * (ct + st), side = 0.5f * (ct - st);  // an echo on the left: ct left, st right
+      constexpr float kCentre = 0.70710678f;
       for (int i = 0; i < n; ++i) {
         delay_time_ += (target - delay_time_) * 0.0005f;
         float rp = float(delay_pos_) - delay_time_;
@@ -240,17 +256,19 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
         const int i0 = int(rp);
         const float f = rp - float(i0);
         const int i1 = i0 + 1 == kDelayFrames ? 0 : i0 + 1;
-        float tap[2];
-        for (int ch = 0; ch < 2; ++ch) tap[ch] = delay_buf_[size_t(2 * i0 + ch)] * (1 - f) + delay_buf_[size_t(2 * i1 + ch)] * f;
-        // Ping-pong: each side feeds the other; the input enters on the left (mono sum).
-        for (int ch = 0; ch < 2; ++ch) delay_lp_[ch] += (tap[ch] - delay_lp_[ch]) * 0.35f;
-        const float in = 0.5f * (delay_in[2 * i] + delay_in[2 * i + 1]);
-        const float wl = in + delay_lp_[1] * fb, wr = delay_lp_[0] * fb;
-        delay_buf_[size_t(2 * delay_pos_)] = wl;
-        delay_buf_[size_t(2 * delay_pos_ + 1)] = wr;
-        loudest = std::max(loudest, std::max(std::fabs(wl), std::fabs(wr)));
-        out[2 * i] += tap[0];
-        out[2 * i + 1] += tap[1];
+        float tap[3];  // centre, left, right
+        for (int ch = 0; ch < 3; ++ch) tap[ch] = delay_buf_[size_t(3 * i0 + ch)] * (1 - f) + delay_buf_[size_t(3 * i1 + ch)] * f;
+        for (int ch = 0; ch < 3; ++ch) delay_lp_[ch] += (tap[ch] - delay_lp_[ch]) * 0.35f;
+        // The input (mono sum) makes the first echo; that feeds the left, and each side the other.
+        const float wc = 0.5f * (delay_in[2 * i] + delay_in[2 * i + 1]);
+        const float wl = (delay_lp_[0] + delay_lp_[2]) * fb, wr = delay_lp_[1] * fb;
+        delay_buf_[size_t(3 * delay_pos_)] = wc;
+        delay_buf_[size_t(3 * delay_pos_ + 1)] = wl;
+        delay_buf_[size_t(3 * delay_pos_ + 2)] = wr;
+        loudest = std::max(loudest, std::max(std::fabs(wc), std::max(std::fabs(wl), std::fabs(wr))));
+        const float sum = tap[1] + tap[2], diff = tap[1] - tap[2];
+        out[2 * i] += tap[0] * kCentre + mid * sum + side * diff;
+        out[2 * i + 1] += tap[0] * kCentre + mid * sum - side * diff;
         if (++delay_pos_ == kDelayFrames) delay_pos_ = 0;
       }
       delay_quiet_ = loudest < 1e-7f ? std::min(delay_quiet_ + n, 1 << 30) : 0;
@@ -258,13 +276,22 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
   }
   // Reverb: asleep a second after its input stopped and its tail fell below -120 dB.
   {
+    if (m.reverb_lofi != reverb_lofi_) {  // the other one starts empty, not with an old tail
+      reverb_lofi_ = m.reverb_lofi;
+      if (reverb_lofi_) init_reverb(reverbs_->lofi, reverbs_->lofi_mem);
+      else init_reverb(reverbs_->clean, reverbs_->clean_mem);
+    }
     if (!silent(reverb_in, n)) reverb_quiet_ = 0;
     if (reverb_quiet_ < 48000) {
-      reverb_->set_time(0.5f + m.reverb_size * 0.48f);
-      reverb_->set_lp(0.3f + m.reverb_tone * 0.6f);
       clouds::FloatFrame* frames = reinterpret_cast<clouds::FloatFrame*>(reverb_frames_.data());
       for (int i = 0; i < n; ++i) frames[i] = clouds::FloatFrame{reverb_in[2 * i], reverb_in[2 * i + 1]};
-      reverb_->Process(frames, size_t(n));
+      auto run = [&](auto& r) {
+        r.set_time(0.5f + m.reverb_size * 0.48f);
+        r.set_lp(0.3f + m.reverb_tone * 0.6f);
+        r.Process(frames, size_t(n));
+      };
+      if (reverb_lofi_) run(reverbs_->lofi);
+      else run(reverbs_->clean);
       float loudest = 0;
       for (int i = 0; i < n; ++i) {
         out[2 * i] += frames[i].l;

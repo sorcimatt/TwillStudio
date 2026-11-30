@@ -39,24 +39,29 @@ inline void Canvas::blend(uint32_t& dst, Color c, int coverage) {
 }
 
 void Canvas::fill(const Rect& r, Color c) {
-  Rect cr = r.intersect(clip_);
+  const Rect cr = r.intersect(clip_);
   if (cr.empty()) return;
   mark_dirty(cr);
-  uint32_t* p = &pixels_[size_t(cr.y) * width_ + cr.x];
+  // The sizes in locals: a pixel is an unsigned int, which C++ lets alias an int, so with the
+  // bounds read from cr or width_ clang can't count the loops and won't vectorise them.
+  const int w = cr.w, h = cr.h;
+  const size_t stride = size_t(width_);
+  const uint32_t argb = c.argb;
+  uint32_t* p = &pixels_[size_t(cr.y) * stride + size_t(cr.x)];
   const uint32_t a = alpha256(c.a());
-  if (cr.w == 1) {  // vertical lines: step down the column directly
+  if (w == 1) {  // vertical lines: step down the column directly
     if (a >= 256) {
-      for (int y = 0; y < cr.h; ++y, p += width_) *p = c.argb;
+      for (int y = 0; y < h; ++y, p += stride) *p = argb;
     } else {
-      for (int y = 0; y < cr.h; ++y, p += width_) *p = blend_px(*p, c.argb, a);
+      for (int y = 0; y < h; ++y, p += stride) *p = blend_px(*p, argb, a);
     }
     return;
   }
-  for (int y = 0; y < cr.h; ++y, p += width_) {
+  for (int y = 0; y < h; ++y, p += stride) {
     if (a >= 256) {
-      std::fill(p, p + cr.w, c.argb);
+      std::fill(p, p + w, argb);
     } else {
-      for (int x = 0; x < cr.w; ++x) p[x] = blend_px(p[x], c.argb, a);
+      for (int x = 0; x < w; ++x) p[x] = blend_px(p[x], argb, a);
     }
   }
 }
@@ -83,7 +88,8 @@ void Canvas::fill_rounded(const Rect& r, float radius, Color c) {
     float dy = 0;
     if (py < r.y + radius) dy = (r.y + radius) - py;
     else if (py > r.bottom() - radius) dy = py - (r.bottom() - radius);
-    for (int x = cr.x; x < cr.right(); ++x) {
+    const int x_end = cr.right();  // a local, as in fill()
+    for (int x = cr.x; x < x_end; ++x) {
       int coverage = 255;
       if (dy > 0 && (x < r.x + ir || x >= r.right() - ir)) {
         float px = x + 0.5f;
@@ -170,10 +176,11 @@ void Canvas::blit(const uint32_t* src, int w, int h, int stride, int x, int y) {
   const Rect cr = Rect{x, y, w, h}.intersect(clip_);
   if (cr.empty() || !src) return;
   mark_dirty(cr);
-  for (int row = 0; row < cr.h; ++row) {
+  const int rows = cr.h, cols = cr.w;  // locals, as in fill()
+  for (int row = 0; row < rows; ++row) {
     const uint32_t* s = src + size_t(cr.y - y + row) * size_t(stride) + (cr.x - x);
     uint32_t* d = &pixels_[size_t(cr.y + row) * width_ + cr.x];
-    for (int i = 0; i < cr.w; ++i) d[i] = s[i] | 0xff000000u;
+    for (int i = 0; i < cols; ++i) d[i] = s[i] | 0xff000000u;
   }
 }
 

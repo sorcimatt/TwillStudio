@@ -1,0 +1,294 @@
+<!doctype html>
+<!-- The cheat sheet. tools/make-cheatsheet.sh fills in @VERSION@ and @FONTS@, takes the screenshots
+     (twill_screens) and prints the PDF; tools/make-site.sh puts it on the website. Keep it to the
+     moves and settings of the current version: it is rebuilt for every release. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twill Studio Cheat Sheet</title>
+<link rel="icon" href="@FAVICON@">
+<style>
+@font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url("@FONTS@/BarlowCondensed-SemiBold.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 700; src: url("@FONTS@/BarlowCondensed-Bold.ttf"); }
+@font-face { font-family: "Inter"; font-weight: 400; src: url("@FONTS@/Inter-Regular.ttf"); }
+@font-face { font-family: "Inter"; font-weight: 600; src: url("@FONTS@/Inter-SemiBold.ttf"); }
+/* One landscape sheet in the app's own look: paper and ink (graphite in the dark), Barlow Condensed
+   capitals for names and keycaps, Inter for reading. Top band: the four screens, each its picture and
+   its moves. Bottom band: what works everywhere, the engines, the drum kit, settings and files. */
+:root {
+  --bg: #F5EFE1;
+  --panel: #FAF6EC;
+  --ink: #151412;
+  --dim: #6B6355;
+  --rule: #D3C9B3;
+  --cap-bg: #151412;
+  --cap-fg: #F5EFE1;
+  --orange: #E58A55; --green: #7DAE88; --blue: #6F8ED6; --purple: #A88AD6;
+  --cond: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1B1B1D; --panel: #26262A; --ink: #ECEBE7; --dim: #A3A19B; --rule: #3A3A3F;
+    --cap-bg: #ECEBE7; --cap-fg: #1B1B1D; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #1B1B1D; --panel: #26262A; --ink: #ECEBE7; --dim: #A3A19B; --rule: #3A3A3F;
+  --cap-bg: #ECEBE7; --cap-fg: #1B1B1D; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font: 12.5px/1.4 var(--sans);
+  -webkit-print-color-adjust: exact; print-color-adjust: exact; }  /* keycaps and swatches on paper too */
+.sheet {
+  max-width: 1320px; margin: 0 auto;
+  padding-block: 20px 28px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 14px;
+}
+
+/* Masthead */
+.mast { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 24px;
+  border-bottom: 3px solid var(--ink); padding-bottom: 8px; }
+.mast h1 { margin: 0; font: 700 34px/0.9 var(--cond); letter-spacing: 0.02em; text-transform: uppercase; }
+.mast h1 span { color: var(--dim); font-weight: 600; }
+.rule-of-thumb { flex: 1 1 420px; min-width: 0; margin: 0; font-size: 13px; }
+.rule-of-thumb b { font-weight: 600; }
+.ver { font: 600 13px var(--cond); letter-spacing: 0.08em; color: var(--dim); text-transform: uppercase; }
+.ver .pdf { margin-left: 10px; color: var(--ink); }
+
+/* Bands of cards */
+.band { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.card { min-width: 0; display: grid; align-content: start; gap: 7px; }
+.card h2 { margin: 0; display: flex; align-items: baseline; gap: 8px;
+  font: 700 19px/1 var(--cond); letter-spacing: 0.04em; text-transform: uppercase; }
+.card h2 small { font: 600 12px var(--cond); letter-spacing: 0.06em; color: var(--dim); }
+.swatch { width: 10px; height: 10px; display: inline-block; flex: none; align-self: center; }
+.shot { display: block; width: 100%; height: auto; border: 1px solid var(--ink); }
+.what { margin: 0; color: var(--dim); font-size: 12px; text-wrap: pretty; }
+
+/* Controls: keycaps then what they do */
+dl.keys { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; align-items: baseline; }
+dl.keys dt { white-space: nowrap; font: 600 11px/1 var(--cond); color: var(--dim); }
+dl.keys dd { margin: 0; min-width: 0; }
+.k { display: inline-block; padding: 2px 4px 1px; border-radius: 2px; background: var(--cap-bg); color: var(--cap-fg);
+  font: 700 11px/1.1 var(--cond); letter-spacing: 0.04em; text-transform: uppercase; }
+.k.soft { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+
+.panel { background: var(--panel); border: 1px solid var(--rule); padding: 10px 12px; }
+.panel h3 { margin: 0 0 4px; font: 700 13px/1 var(--cond); letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); }
+.panel p, .panel ul { margin: 0; }
+.panel ul { padding-left: 14px; display: grid; gap: 2px; }
+.split { display: grid; gap: 10px; }
+
+/* Engines, numbered as the Engine row numbers them */
+ol.engines { margin: 0; padding: 0; list-style: none; display: grid; grid-auto-flow: column;
+  grid-template-rows: repeat(13, auto); column-gap: 12px; font: 600 12.5px/1.35 var(--cond); letter-spacing: 0.02em; }
+ol.engines li { display: flex; gap: 5px; min-width: 0; }
+ol.engines .n { color: var(--dim); min-width: 1.4em; text-align: right; font-variant-numeric: tabular-nums; }
+ol.engines .sampler { color: var(--ink); }
+ol.engines .sampler .name { box-shadow: inset 0 -2px 0 var(--orange); }
+
+.keymap { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; }
+.keymap span { white-space: nowrap; }
+.keymap .k { margin-right: 2px; }
+code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
+
+@media (max-width: 1100px) { .band { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .band { grid-template-columns: minmax(0, 1fr); } .mast h1 { font-size: 28px; } }
+
+/* On paper: one landscape page */
+@page { size: letter landscape; margin: 0.3in; }
+@media print {
+  :root { --bg: #fff; --panel: #F7F3E8; --ink: #151412; --dim: #5E574A; --rule: #CFC6B2; --cap-bg: #151412; --cap-fg: #fff; }
+  body { font-size: 7.6px; }
+  .sheet { max-width: none; padding: 0; gap: 7px; }
+  .band { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+  .mast h1 { font-size: 22px; } .rule-of-thumb { font-size: 8.5px; } .ver { font-size: 8px; }
+  .mast { padding-bottom: 4px; border-bottom-width: 2px; }
+  .card { gap: 4px; } .card h2 { font-size: 12.5px; } .card h2 small { font-size: 8px; }
+  .what { font-size: 7.4px; }
+  dl.keys { gap: 1.5px 5px; } .k { font-size: 7px; padding: 1px 3px 0; } dl.keys dt { font-size: 7px; }
+  .panel { padding: 5px 7px; } .panel h3 { font-size: 8px; margin-bottom: 2px; }
+  ol.engines { font-size: 7.8px; } .keymap { font-size: 7.4px; } code { font-size: 7.6px; }
+  .shot { border-width: 0.5px; }
+  .ver .pdf { display: none; }
+}
+</style>
+</head>
+<body>
+
+<main class="sheet">
+  <header class="mast">
+    <h1>Twill Studio <span>Cheat sheet</span></h1>
+    <p class="rule-of-thumb"><b>One set of moves on every screen:</b> <span class="k">A</span> adds and selects, <span class="k">B</span> deletes, <span class="k">Y</span> copies, <span class="k">X</span> opens. Hold a button and use the d-pad to change what it holds. <span class="k">Sel</span>+<span class="k">X</span> opens the settings anywhere, and the hint bar at the foot of the screen always shows what you can do.</p>
+    <span class="ver">Version @VERSION@ <a class="pdf" href="Twill-Studio-Cheat-Sheet.pdf">PDF to print</a></span>
+  </header>
+
+  <section class="band" aria-label="The four screens">
+    <article class="card">
+      <h2><span class="swatch" style="background:var(--blue)"></span>Arrange <small>The song</small></h2>
+      <img class="shot" src="screens/arrange.png" alt="The arrangement: six tracks of clips on a timeline, drums, bass, chords, lead, pluck and pad">
+      <p class="what">A row per track, clips on a timeline. Each track's name and engine are on its left.</p>
+      <dl class="keys">
+        <dt><span class="k">A</span></dt><dd>new clip / select</dd>
+        <dt><span class="k">A</span> + <span class="k">◀ ▶</span></dt><dd>clip length</dd>
+        <dt><span class="k">B</span></dt><dd>delete clip</dd>
+        <dt><span class="k">B</span> + <span class="k">◀ ▶</span></dt><dd>move clip</dd>
+        <dt><span class="k">Y</span></dt><dd>duplicate clip</dd>
+        <dt><span class="k">X</span></dt><dd>clip panel: open in the roll, length, linked copy</dd>
+        <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">D-pad</span></dt><dd>zoom / page</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h2><span class="swatch" style="background:var(--orange)"></span>Roll <small>The notes</small></h2>
+      <img class="shot" src="screens/roll.png" alt="The piano roll on the drum kit: one row per drum, with a velocity lane below">
+      <p class="what">The open clip's notes. On a drum kit, a row per drum. Lanes below: velocity and automation.</p>
+      <dl class="keys">
+        <dt><span class="k">A</span></dt><dd>add / select note</dd>
+        <dt><span class="k">A</span> + <span class="k">◀ ▶</span> / <span class="k">▲ ▼</span></dt><dd>length / pitch</dd>
+        <dt><span class="k">B</span> · <span class="k">B</span> + <span class="k">D-pad</span></dt><dd>delete note · move notes</dd>
+        <dt>…+ <span class="k">L1</span> / <span class="k">R1</span></dt><dd>fine steps / by the octave</dd>
+        <dt><span class="k">Y</span> + <span class="k">D-pad</span> · <span class="k">Y</span> + <span class="k">A</span></dt><dd>select an area · select all</dd>
+        <dt><span class="k">X</span></dt><dd>note panel (velocity, probability, glide, locks) or clip panel (key, scale, lanes)</dd>
+        <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">D-pad</span></dt><dd>grid / page</dd>
+        <dt><span class="k">Sel</span> + <span class="k">▲ ▼</span></dt><dd>between the notes and the lane</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h2><span class="swatch" style="background:var(--green)"></span>Sound <small>The instrument</small></h2>
+      <img class="shot" src="screens/synth.png" alt="The sound view on the bass track: the Engine row set to Virtual analog, its settings, and the engine's big Harmonics, Timbre and Morph bars">
+      <p class="what">The track's engine and its settings. Choosing an envelope or filter setting shows its graph.</p>
+      <dl class="keys">
+        <dt><span class="k">▲ ▼</span></dt><dd>choose a setting</dd>
+        <dt><span class="k">◀ ▶</span></dt><dd>change it (<span class="k">R1</span> held: bigger steps)</dd>
+        <dt><span class="k">A</span></dt><dd>browse: samples, presets, kits</dd>
+        <dt><span class="k">B</span></dt><dd>reset the setting</dd>
+        <dt><span class="k">Y</span></dt><dd>listen</dd>
+        <dt><span class="k">X</span></dt><dd>track settings: name, level, pan, mute, solo</dd>
+        <dt><span class="k">Sel</span> + <span class="k">▲ ▼</span></dt><dd>previous / next track</dd>
+      </dl>
+    </article>
+
+    <article class="card">
+      <h2><span class="swatch" style="background:var(--purple)"></span>Mix <small>The balance</small></h2>
+      <img class="shot" src="screens/mix.png" alt="The mixer: a strip per track with level, pan, chorus, delay and reverb sends, mute and solo, and the master">
+      <p class="what">A strip per track: level, pan, three effect sends, mute and solo. The master has EQ and a compressor.</p>
+      <dl class="keys">
+        <dt><span class="k">D-pad</span></dt><dd>move around the strips</dd>
+        <dt><span class="k">A</span> + <span class="k">D-pad</span></dt><dd>change the setting</dd>
+        <dt><span class="k">B</span></dt><dd>reset it</dd>
+        <dt><span class="k">Y</span></dt><dd>listen</dd>
+        <dt><span class="k">X</span></dt><dd>effects: reverb (clean or lo-fi), delay (1/32 to a bar, width), chorus, EQ, compressor, limiter, output boost</dd>
+      </dl>
+    </article>
+  </section>
+
+  <section class="band" aria-label="Everywhere, engines, drum kit and files">
+    <article class="card">
+      <h2>Everywhere</h2>
+      <dl class="keys">
+        <dt><span class="k">Start</span></dt><dd>play / stop</dd>
+        <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">Start</span></dt><dd>play from the cursor</dd>
+        <dt><span class="k">L2</span> / <span class="k">R2</span></dt><dd>previous / next screen</dd>
+        <dt><span class="k">Sel</span> + <span class="k">◀ ▶</span></dt><dd>previous / next screen</dd>
+        <dt><span class="k">Sel</span> + <span class="k">B</span> / <span class="k">A</span></dt><dd>undo / redo</dd>
+        <dt><span class="k">Sel</span> + <span class="k">Y</span> / <span class="k">R1</span></dt><dd>copy / paste</dd>
+        <dt><span class="k">Sel</span> + <span class="k">X</span> or <span class="k">Menu</span></dt><dd>settings and the main menu</dd>
+        <dt><span class="k">B</span> or <span class="k">X</span></dt><dd>close a panel</dd>
+        <dt><span class="k">Menu</span> + <span class="k">Start</span></dt><dd>quit (KNULLI: <span class="k">Sel</span> + <span class="k">Start</span>; sndstation: <span class="k">Menu</span>)</dd>
+      </dl>
+      <div class="panel">
+        <h3>On a keyboard or in the browser</h3>
+        <div class="keymap">
+          <span><span class="k soft">X</span>A</span><span><span class="k soft">Z</span>B</span><span><span class="k soft">A</span>Y</span><span><span class="k soft">S</span>X</span>
+          <span><span class="k soft">Q</span>L1</span><span><span class="k soft">W</span>R1</span><span><span class="k soft">1</span>L2</span><span><span class="k soft">2</span>R2</span>
+          <span><span class="k soft">Enter</span>Start</span><span><span class="k soft">Tab</span>Select</span><span><span class="k soft">Esc</span>Menu</span><span><span class="k soft">Arrows</span>D-pad</span>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2>Engines <small>The Engine row, in order</small></h2>
+      <ol class="engines">
+        <li><span class="n">1</span><span>Analog + filter</span></li>
+        <li><span class="n">2</span><span>Phase distortion</span></li>
+        <li><span class="n">3–5</span><span>6-op FM banks 1–3</span></li>
+        <li><span class="n">6</span><span>Wave terrain</span></li>
+        <li><span class="n">7</span><span>String machine</span></li>
+        <li><span class="n">8</span><span>Chiptune Arp</span></li>
+        <li><span class="n">9</span><span>Virtual analog</span></li>
+        <li><span class="n">10</span><span>Waveshaper</span></li>
+        <li><span class="n">11</span><span>Two-op FM</span></li>
+        <li><span class="n">12</span><span>Formant</span></li>
+        <li><span class="n">13</span><span>Additive</span></li>
+        <li><span class="n">14</span><span>Wavetable</span></li>
+        <li><span class="n">15</span><span>Chords</span></li>
+        <li><span class="n">16</span><span>Speech</span></li>
+        <li><span class="n">17</span><span>Swarm</span></li>
+        <li><span class="n">18</span><span>Filtered noise</span></li>
+        <li><span class="n">19</span><span>Particles</span></li>
+        <li><span class="n">20</span><span>Plucked string</span></li>
+        <li><span class="n">21</span><span>Modal resonator</span></li>
+        <li><span class="n">22–24</span><span>Bass drum, Snare, Hi-hat</span></li>
+        <li class="sampler"><span class="n">25</span><span class="name">Sampler</span></li>
+        <li class="sampler"><span class="n">26</span><span class="name">Slicer</span></li>
+        <li class="sampler"><span class="n">27</span><span class="name">Drum kit</span></li>
+        <li class="sampler"><span class="n">28</span><span class="name">Multisampler</span></li>
+        <li><span class="n">29</span><span>MIDI out</span></li>
+      </ol>
+      <p class="what">Synths: Harmonics, Timbre and Morph, then a low-pass gate or ADSR. Every sound has a filter, drive, four modulators and Timing. <b>Load</b> / <b>Save as a sound preset</b>, at the top of the Sound screen, keep a whole sound.</p>
+    </article>
+
+    <article class="card">
+      <h2><span class="swatch" style="background:var(--blue)"></span>Drum kit <small>Sixteen pads</small></h2>
+      <img class="shot" src="screens/kit.png" alt="The Drum kit engine: sixteen pads in a four by four grid, the selected pad's settings on the left">
+      <ul class="what" style="padding-left:14px;margin:0;display:grid;gap:2px">
+        <li>A new Drum kit starts as the factory kit. Pads play C2 upward, kick on C2.</li>
+        <li><b>Slot</b> picks a pad. Each pad has its own sample, tune, level, pan, choke group and decay.</li>
+        <li><b>Slot reverb / delay / chorus</b> send just that drum to an effect, on top of the track's sends.</li>
+        <li><b>Load a kit</b> / <b>Save the kit</b> keep all sixteen pads. <b>Record into slot</b> samples a USB input.</li>
+      </ul>
+    </article>
+
+    <article class="card">
+      <div class="split">
+        <div class="panel">
+          <h3>Settings <span class="k">Sel</span> + <span class="k">X</span></h3>
+          <ul>
+            <li><b>Song:</b> name, save, load, new project</li>
+            <li><b>Render to WAV</b> or <b>Render stems</b>, one file per track</li>
+            <li><b>Music:</b> tempo, and the song's key and scale</li>
+            <li><b>MIDI:</b> devices, clock, record from a keyboard</li>
+            <li><b>Theme:</b> light or dark; <b>Controls</b> lists every move</li>
+          </ul>
+        </div>
+        <div class="panel">
+          <h3>Where things are kept</h3>
+          <ul>
+            <li><code>projects/</code> songs, plus an autosave</li>
+            <li><code>samples/</code> your WAVs; <code>samples/Recorded/</code> recordings</li>
+            <li><code>sounds/</code> sound presets · <code>kits/</code> saved kits</li>
+            <li><code>renders/</code> WAV renders and stems</li>
+          </ul>
+          <p class="what" style="margin-top:4px">On KNULLI in <code>roms/ports/twill/</code>; on muOS, NextUI and TrimUI in <code>TwillStudio/</code> on the card; on sndstation in <code>~/TwillStudio/</code>.</p>
+        </div>
+        <div class="panel">
+          <h3>Good to know</h3>
+          <ul>
+            <li><b>Parameter locks:</b> <span class="k">X</span> on a note in the roll sets up to four sound settings for that note alone.</li>
+            <li>Undo covers everything, including paste and loading presets.</li>
+            <li><b>Timing</b> (Sound screen) plays a track up to 250 ms early or late: early for a sound that's slow to start.</li>
+          </ul>
+        </div>
+      </div>
+    </article>
+  </section>
+</main>
+</body>
+</html>

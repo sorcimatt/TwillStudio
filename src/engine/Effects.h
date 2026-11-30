@@ -1,5 +1,6 @@
 // The send effects and the master section (design §6, "Mixer and effects"): chorus, a tempo-synced
-// ping-pong delay and a reverb (Clouds' reverb, vendored) on send buses, then a three-band EQ.
+// ping-pong delay and a reverb (Clouds' reverb, in engine/SendReverb.h: clean, or Lo-fi as the original)
+// on send buses, then a three-band EQ.
 // Real-time safe: all memory is allocated up front.
 #pragma once
 #include <cstdint>
@@ -7,10 +8,6 @@
 #include <vector>
 
 #include "model/Project.h"
-
-namespace clouds {
-class Reverb;
-}
 
 namespace twill {
 
@@ -20,8 +17,9 @@ class Effects {
   ~Effects();
 
   // In: the three send buses (interleaved stereo, n frames). Out: added to `out`.
+  // `bar_beats`: a bar's length in beats, for the delay's longest time.
   void process(const MixSettings& m, float tempo, const float* chorus_in, const float* delay_in,
-               const float* reverb_in, float* out, int n);
+               const float* reverb_in, float* out, int n, float bar_beats = 4);
   // The master EQ, in place.
   void master_eq(const MixSettings& m, float* io, int n);
   // The master compressor, in place: stereo-linked, 10 ms attack, automatic makeup gain.
@@ -65,19 +63,21 @@ class Effects {
   float chorus_phase_ = 0;
   int chorus_quiet_ = 0;           // frames since anything was sent to it
   // Delay.
-  std::vector<float> delay_buf_;   // stereo ring
+  std::vector<float> delay_buf_;   // ring of three channels: the first echo (centre), left, right
   int delay_pos_ = 0;
-  float delay_lp_[2] = {};
+  float delay_lp_[3] = {};
   float delay_time_ = 0;           // smoothed, in samples
   int delay_quiet_ = 0;            // frames since it last wrote anything above -140 dB
   bool delay_asleep_ = false;
   int reverb_quiet_ = 0;           // frames since it last had input or played above -120 dB
-  // Reverb, built in zeroed memory: it reads some of its state before setting it.
-  struct ReverbDeleter {
-    void operator()(clouds::Reverb* r) const;
+  // The reverb, clean and Lo-fi (MixSettings::reverb_lofi), each built in zeroed memory: it reads
+  // some of its state before setting it. Switching clears the one switched to.
+  struct Reverbs;
+  struct ReverbsDeleter {
+    void operator()(Reverbs* r) const;
   };
-  std::unique_ptr<clouds::Reverb, ReverbDeleter> reverb_;
-  std::vector<uint16_t> reverb_mem_;
+  std::unique_ptr<Reverbs, ReverbsDeleter> reverbs_;
+  bool reverb_lofi_ = false;
   std::vector<float> reverb_frames_;
   // EQ.
   Biquad eq_[3];

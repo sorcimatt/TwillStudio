@@ -13,7 +13,8 @@ namespace twill {
 // across it.
 class Adsr {
  public:
-  enum Stage { kIdle, kAttack, kDecay, kRelease };
+  enum Stage { kIdle, kDuck, kAttack, kDecay, kRelease };
+  static constexpr float kDuckSeconds = 0.003f;  // a retriggered note's dip to silence, at most
 
   void gate_on() { stage_ = kAttack; }
   // Legato: a releasing envelope goes back to its decay/sustain from where it is.
@@ -31,27 +32,36 @@ class Adsr {
   void reset() {
     stage_ = kIdle;
     level_ = 0;
-    from_ = -1;
     force_release_ = 0;
   }
-  // A new note on a sounding voice: attack from zero, but the first block ramps down from the
-  // current level rather than jumping, so it doesn't click.
+  // A new note on a sounding voice: attack from zero, after a straight dip from the current level
+  // (3 ms from full), so it doesn't click.
   void retrigger() {
     const float was = level_;
     reset();
-    from_ = was;
-    stage_ = kAttack;
+    if (was > 1e-4f) {
+      level_ = was;
+      stage_ = kDuck;
+    } else {
+      stage_ = kAttack;
+    }
   }
   bool idle() const { return stage_ == kIdle; }
   float level() const { return level_; }
 
   // Advances `n` samples; returns the level at the start of the block (ramp from it to level()).
   float advance(const ToneSettings& t, int n, float sample_rate) {
-    const float start = from_ >= 0 ? from_ : level_;
-    from_ = -1;
+    const float start = level_;
     const float dt = n / sample_rate;
     switch (stage_) {
       case kIdle:
+        break;
+      case kDuck:
+        level_ -= dt / kDuckSeconds;
+        if (level_ <= 0) {
+          level_ = 0;
+          stage_ = kAttack;
+        }
         break;
       case kAttack: {
         level_ += dt / std::max(1e-4f, env_seconds(t.attack));
@@ -84,7 +94,6 @@ class Adsr {
  private:
   Stage stage_ = kIdle;
   float level_ = 0;
-  float from_ = -1;  // the next block ramps from here (retrigger), when >= 0
   float force_release_ = 0;
 };
 
@@ -97,17 +106,26 @@ inline float fast_tanh(float x) {
   return std::max(-1.0f, std::min(1.0f, v));
 }
 
-// Filter (state-variable, 12 dB/octave) and drive, on a stereo pair.
+// Filter (state-variable, 12 dB/octave) and drive, on a stereo pair. Low + high-pass runs a second
+// pair of filters after the first, both at a Q of 0.707 (no resonance), so a cutoff left at its end
+// leaves its side flat.
 class ToneStage {
  public:
   void reset() {
     for (auto& f : svf_) f.Init();
+    for (auto& f : hp_) f.Init();
   }
   void set(const ToneSettings& t, float sample_rate) {
     type_ = t.filter;
     drive_ = t.drive;
     if (type_ == FilterType::Off) return;
     const float f = std::min(0.45f, cutoff_hz(t.cutoff) / sample_rate);
+    if (type_ == FilterType::LowHighPass) {
+      const float hf = std::min(0.45f, cutoff_hz(t.hp_cutoff) / sample_rate);
+      for (auto& s : svf_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, 0.7071f);
+      for (auto& s : hp_) s.set_f_q<stmlib::FREQUENCY_FAST>(hf, 0.7071f);
+      return;
+    }
     const float q = 0.5f * std::pow(40.0f, t.resonance);  // 0.5 to 20
     for (auto& s : svf_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, q);
   }
@@ -127,6 +145,10 @@ class ToneStage {
             l[i] = svf_[0].Process<stmlib::FILTER_MODE_HIGH_PASS>(l[i]);
             r[i] = svf_[1].Process<stmlib::FILTER_MODE_HIGH_PASS>(r[i]);
             break;
+          case FilterType::LowHighPass:
+            l[i] = hp_[0].Process<stmlib::FILTER_MODE_HIGH_PASS>(svf_[0].Process<stmlib::FILTER_MODE_LOW_PASS>(l[i]));
+            r[i] = hp_[1].Process<stmlib::FILTER_MODE_HIGH_PASS>(svf_[1].Process<stmlib::FILTER_MODE_LOW_PASS>(r[i]));
+            break;
           case FilterType::Off:
             break;
         }
@@ -145,6 +167,7 @@ class ToneStage {
 
  private:
   stmlib::Svf svf_[2];
+  stmlib::Svf hp_[2];  // low + high-pass: the high-pass half
   FilterType type_ = FilterType::Off;
   float drive_ = 0;
 };

@@ -20,6 +20,7 @@ cp "$ROOT/packaging/knulli/README.txt" "$STAGE/twill/"
 cp "$BIN" "$STAGE/twill/twill.aarch64"  # already stripped (the toolchain links with -s)
 chmod 755 "$STAGE/Twill Studio.sh" "$STAGE/twill/twill.aarch64"
 "$ROOT/tools/copy-licenses.sh" "$STAGE/twill/licenses"
+"$ROOT/tools/copy-cheatsheet.sh" "$STAGE/twill"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
 
 mkdir -p "$(dirname "$OUT")"

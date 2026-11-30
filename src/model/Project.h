@@ -53,6 +53,7 @@ enum ParamId : uint16_t {
   kParamSustain = 46,
   kParamRelease = 47,
   kParamAmpMode = 48,  // macro oscillator: 0 = its own low-pass gate, 1 = the ADSR
+  kParamHpCutoff = 49,  // the high-pass half of FilterType::LowHighPass
   // MIDI Out: the track's two assignable controllers (Track::midi_cc), 0-127.
   kParamMidiCcA = 60,
   kParamMidiCcB = 61,
@@ -77,6 +78,8 @@ enum ParamId : uint16_t {
   kParamCompRatio = 311,
   kParamCompRelease = 312,
   kParamLimiter = 313,  // master limiter: 1 on, 0 off (a soft clip instead)
+  kParamReverbLofi = 314,  // reverb type: 0 clean, 1 Lo-fi
+  kParamDelayWidth = 315,
 };
 
 enum class InstrumentType : uint8_t;  // below
@@ -232,7 +235,9 @@ struct MacroSettings {
 // Multi: a multisample, its zones read from a sample library's preset (model/Multisample.h).
 enum class SamplerMode : uint8_t { Single = 0, Slice = 1, Kit = 2, Multi = 3 };
 enum class LoopMode : uint8_t { Off = 0, Forward = 1, PingPong = 2 };
-enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3 };
+// LowHighPass: a low-pass into a high-pass, no resonance; cutoff is the low-pass's, hp_cutoff the
+// high-pass's.
+enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3, LowHighPass = 4 };
 
 constexpr int kKitSlots = 16;  // kit slot i plays on note kKitFirstNote + i
 constexpr int kKitFirstNote = 36;
@@ -244,9 +249,12 @@ struct KitSlot {
   float pan = 0;
   int choke = 0;       // 0: none; slots sharing a group cut each other off
   float decay = 1;     // 0-1, see kit_decay_seconds(); 1: the whole sample (track chunk version 8)
+  // This drum's own sends, 0-1, added to the track's (version 12): the snare to the reverb, say.
+  float send_chorus = 0, send_delay = 0, send_reverb = 0;
   bool operator==(const KitSlot& o) const {
     return sample == o.sample && tune == o.tune && level == o.level && pan == o.pan && choke == o.choke &&
-           decay == o.decay;
+           decay == o.decay && send_chorus == o.send_chorus && send_delay == o.send_delay &&
+           send_reverb == o.send_reverb;
   }
 };
 
@@ -300,6 +308,7 @@ std::vector<ParamId> mod_destinations(InstrumentType t);
 struct ToneSettings {
   FilterType filter = FilterType::Off;
   float cutoff = 1, resonance = 0, drive = 0;
+  float hp_cutoff = 0;  // LowHighPass only (track chunk version 11)
   float attack = 0, decay = 0.5f, sustain = 1, release = 0.3f;  // 0-1, see env_seconds()
   int amp_mode = 0;  // macro oscillator: 0 = its low-pass gate, 1 = the ADSR
   bool operator==(const ToneSettings& o) const;
@@ -333,6 +342,10 @@ struct Track {
   float level = 0.8f;  // 0-1
   float pan = 0;       // -1..1
   float send_chorus = 0, send_delay = 0, send_reverb = 0;  // 0-1
+  // When the track's notes play against the beat, in ms (kTimingMs either way): below 0 early, for a
+  // sound that's slow to start; above 0 late. Part of the sound, so sound presets keep it
+  // (track chunk version 13).
+  int timing_ms = 0;
   Modulator mods[kModulators];
   int midi_channel = 0;  // MIDI Out tracks: 0-15 (track chunk version 4)
   int midi_cc[2] = {1, 74};  // MIDI Out tracks: the controllers kParamMidiCcA/B send (version 5)
@@ -349,13 +362,41 @@ struct Track {
   bool operator==(const Track& o) const;
 };
 
+// A track's sound, as a sound preset or kit keeps it: the instrument and everything on the sound
+// page (engine or sampler settings, kit slots, filter, drive, envelope, modulators, voices), not
+// the mixer's settings, the name, colour or MIDI. Copies those from `from` onto `to`.
+void copy_sound(const Track& from, Track& to);
+constexpr int kTimingMs = 250;  // Track::timing_ms's range, either way
+// "On the beat", "30 ms early", "12 ms late".
+std::string timing_label(int ms);
+// Whether a track's sound can be kept as a preset: the synth and the sampler (not MIDI Out or a
+// plugin).
+bool has_sound_preset(const Track& t);
+// A sampler track in kit mode: its presets are kits.
+bool is_kit(const Track& t);
+
+// The delay's times: MixSettings::delay_time (0-1) picks one of these divisions, evenly spaced: 1/32,
+// 1/16, 1/8 triplet, 1/8, dotted 1/8, 1/4, dotted 1/4, 1/2, a bar. (Before PROJ version 9 there were
+// seven, 1/16 to 1/2; older songs' settings and lanes are moved onto these when loaded.)
+constexpr int kDelayDivisions = 9;
+int delay_division(float delay_time);
+// The division's length in beats; a bar is `bar_beats` (4 in 4/4, 3 in 6/8).
+float delay_division_beats(int division, float bar_beats);
+const char* delay_division_name(int division);
+
 // The master section and the send effects' settings.
 struct MixSettings {
   float master = 1;                            // 0-1.5
   float eq_low = 0, eq_mid = 0, eq_high = 0;   // -1..1 (x 12 dB)
   float reverb_size = 0.6f, reverb_tone = 0.5f;
-  float delay_time = 0.5f;                     // 0-1: 1/16, 1/8T, 1/8, dotted 1/8, 1/4, dotted 1/4, 1/2
+  // The reverb's tail kept at 12 bits, as the original was: grainy as it fades, then cut off at
+  // about -60 dB. Off: kept in floats, a smooth fade (PROJ version 7; songs from before load clean).
+  bool reverb_lofi = false;
+  float delay_time = 0.625f;                   // 0-1: a division (delay_division()); 1/4
   float delay_feedback = 0.4f;
+  // How far apart the delay's echoes after the first (which is centred) bounce: 0 all in the centre,
+  // 1 hard left and right (PROJ version 8; songs from before load at 1, the ping-pong they had).
+  float delay_width = 0.7f;
   float chorus_rate = 0.3f, chorus_depth = 0.5f;
   // Master compressor, after the EQ: threshold 0-1 (0 off, 1 = -40 dB), ratio 0-1 (1.5:1 to 10:1),
   // release 0-1 (30 ms to 1 s). See comp_threshold_db() and friends.

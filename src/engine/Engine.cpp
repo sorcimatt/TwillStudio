@@ -79,8 +79,9 @@ MacroParams macro_params_for(const MacroSettings& s, const ToneSettings& tone, f
 Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique<Effects>()) {
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
-  voices_.reserve(size_t(std::max(1, max_voices)));
-  for (int i = 0; i < std::max(1, max_voices); ++i) {
+  max_voices_ = std::max(1, max_voices);
+  voices_.reserve(size_t(max_voices_ + kCutReserve));
+  for (int i = 0; i < max_voices_ + kCutReserve; ++i) {
     voices_.push_back(std::make_unique<Voice>());
     voices_.back()->tone.reset();
   }
@@ -202,6 +203,11 @@ void Engine::apply_command(const Command& c) {
             r = (rng_ >> 8) / float(1 << 24) * 2 - 1;
           }
       }
+      if (!playing_.load()) {
+        started_at_ = tick_;
+        first_block_ = true;
+        looped_ = false;
+      }
       playing_.store(true);
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
@@ -219,6 +225,9 @@ void Engine::apply_command(const Command& c) {
       reset_midi_cc();
       tick_ = anchor_tick_ = c.value;
       anchor_clock_ = clock_;
+      started_at_ = tick_;
+      first_block_ = true;
+      looped_ = false;
       position_.store(Tick(tick_));
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
@@ -300,11 +309,17 @@ void Engine::apply_command(const Command& c) {
 
 Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
   const bool kit = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
-  auto same = [&](const Voice& v) { return v.track == track && (!kit || v.note.pitch == pitch); };
-  // Mono tracks keep one voice, like a mono synth (in a kit: one per drum).
+  auto same = [&](const Voice& v) { return v.track == track && v.cut_left == 0 && (!kit || v.note.pitch == pitch); };
+  const bool synth = t.instrument == InstrumentType::Macro;
+  // Mono tracks keep one note, like a mono synth (in a kit: one per drum). A synth keeps its voice,
+  // for legato and glide (its envelope dips to the new note, Adsr::retrigger); a sample's note is
+  // cut, fading out, and the new one starts on another voice.
   if (t.voices == 1)
     for (auto& v : voices_)
-      if (same(*v)) return v.get();
+      if (same(*v)) {
+        if (synth) return v.get();
+        cut(*v);
+      }
   // At the track's polyphony: take its oldest held note.
   int held = 0;
   Voice* oldest_held = nullptr;
@@ -313,31 +328,56 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
       ++held;
       if (!oldest_held || v->started < oldest_held->started) oldest_held = v.get();
     }
-  if (held >= t.voices && oldest_held) return oldest_held;
-  return any_voice(t.instrument == InstrumentType::Macro);
+  if (held >= t.voices && oldest_held) cut(*oldest_held);
+  return any_voice(synth);
+}
+
+void Engine::cut(Voice& v) {
+  if (v.track < 0 || v.cut_left > 0) return;
+  v.cut_left = kCutSamples;
+  v.gate = 0;  // no longer a held note: not counted, not released again
+  v.live = false;
+  v.released = clock_;
 }
 
 Engine::Voice* Engine::any_voice(bool synth) {
   // With the synth voices all in use, a macro note takes one of them, so the macro oscillators
   // never cost more than their limit however many samples play.
-  int synths = 0;
-  if (synth && max_synth_voices_)
-    for (auto& v : voices_) synths += v->track >= 0 && v->instrument == InstrumentType::Macro;
+  // Voices fading out after a cut don't count: they are the reserve's.
+  int synths = 0, busy = 0;
+  Voice* free_voice = nullptr;
+  for (auto& v : voices_) {
+    if (v->track < 0) {
+      if (!free_voice) free_voice = v.get();
+      continue;
+    }
+    if (v->cut_left > 0) continue;
+    ++busy;
+    synths += v->instrument == InstrumentType::Macro;
+  }
   const bool synth_only = synth && max_synth_voices_ && synths >= max_synth_voices_;
-  // A free voice, else the oldest released one anywhere, else the oldest of all.
+  if (free_voice && busy < max_voices_ && !synth_only) return free_voice;
+  // At the limit: the oldest released note (of the synth voices, if that's the limit), else the
+  // oldest held one, fades out to make room.
   Voice* best = nullptr;
   for (auto& v : voices_) {
-    if (synth_only && (v->track < 0 || v->instrument != InstrumentType::Macro)) continue;
-    if (v->track < 0) return v.get();
+    if (v->track < 0 || v->cut_left > 0) continue;
+    if (synth_only && v->instrument != InstrumentType::Macro) continue;
     bool better = !best || (v->gate == 0 && best->gate > 0) ||
                   ((v->gate == 0) == (best->gate == 0) && v->started < best->started);
     if (better) best = v.get();
   }
-  // Out of voices: count it if what's cut off is a held note, or a tail still loud enough to
-  // notice going (above -30 dB), so the app can say so. Quieter tails vanish unnoticed in a mix.
+  // Count it if what's cut off is a held note, or a tail still loud enough to notice going (above
+  // -30 dB), so the app can say so. Quieter tails vanish unnoticed in a mix.
   if (best && (best->gate > 0 || best->last_peak * best->gain > kAudibleTail))
     voices_stolen_.store(voices_stolen_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-  return best;
+  if (best) cut(*best);
+  if (free_voice) return free_voice;
+  // The reserve is in use too (many cuts at once): the voice nearest the end of its fade, at once.
+  Voice* last = nullptr;
+  for (auto& v : voices_)
+    if (v->cut_left > 0 && (!last || v->cut_left < last->cut_left)) last = v.get();
+  return last ? last : best ? best : voices_[0].get();
 }
 
 bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone) {
@@ -345,6 +385,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   const Settings s = locked(t, n);
   const SnapSampler& sm = s.sampler;
   v.pan = 0;
+  v.send_add[0] = v.send_add[1] = v.send_add[2] = 0;
   v.choke = 0;
   v.fade = 1;
   v.fade_per_block = 1;
@@ -404,6 +445,9 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
       semitones = sm.kit[i].tune + sm.fine;
       v.gain *= sm.kit[i].level;
       v.pan = sm.kit[i].pan;
+      v.send_add[0] = sm.kit[i].send_chorus;
+      v.send_add[1] = sm.kit[i].send_delay;
+      v.send_add[2] = sm.kit[i].send_reverb;
       v.choke = sm.kit[i].choke;
       if (const float secs = kit_decay_seconds(sm.kit[i].decay); secs > 0)
         v.fade_per_block = std::pow(0.001f, float(kSubBlock) / (secs * float(kSampleRate)));  // -60 dB in secs
@@ -445,6 +489,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone) {
   const SnapTrack& t = snap_->tracks[size_t(track)];
   v.track = track;
+  v.cut_left = 0;
   v.instrument = t.instrument;
   v.note = n;
   v.gain = n.velocity / 127.0f;
@@ -579,11 +624,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   }
   if (held >= t.voices && oldest_pitch >= 0)
     for (auto& v : voices_)
-      if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) {
-        v->env.kill(kChokeSeconds);
-        v->gate = 0;
-        v->live = false;
-      }
+      if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) cut(*v);
   for (int k = 0; k < count; ++k) {
     Voice* v = any_voice(false);
     start_voice(*v, track, n, gate, false, play[k]);
@@ -639,24 +680,50 @@ void Engine::start_note(int track, const Note& n, double tps) {
 
 void Engine::schedule(double t0, double t1) {
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
+  const double ls = snap_->loop_start, le = snap_->loop_end;
   for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
     const SnapTrack& t = snap_->tracks[size_t(ti)];
     if (!t.audible) continue;
-    for (const SnapPlacement& pl : t.placements) {
-      if (pl.start >= t1) break;  // placements are sorted by start
-      double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
-      if (a >= b) continue;
-      // Into clip time, looping the clip.
-      const double len = pl.clip->length;
-      double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
-      double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
-      for (auto& seg : segments) {
-        if (seg[1] <= seg[0]) continue;
-        const auto& notes = pl.clip->notes;
-        auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
-                                   [](const Note& n, double s) { return n.start < s; });
-        for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
-      }
+    // How far ahead of the transport this track's notes are found: early is ahead, late behind.
+    double lead = -t.timing_ms * 0.001 * kSampleRate * tps;
+    if (loop) lead = std::max(-(le - ls) / 2, std::min((le - ls) / 2, lead));
+    if (lead == 0) {
+      schedule_track(ti, t0, t1, tps);
+      continue;
+    }
+    double a = first_block_ && lead > 0 ? t0 : t0 + lead, b = t1 + lead;
+    if (loop && lead > 0 && t0 < le && b > le) {
+      // Early, near the loop's end: the notes just after the loop's start, ahead of the wrap.
+      if (a < le) schedule_track(ti, a, le, tps);
+      schedule_track(ti, ls + std::max(0.0, a - le), ls + (b - le), tps);
+    } else if (loop && lead < 0 && looped_ && t0 >= ls && a < ls) {
+      // Late, just after the wrap: the notes from the loop's end.
+      schedule_track(ti, le - (ls - a), std::min(le, le - (ls - b)), tps);
+      if (b > ls) schedule_track(ti, ls, b, tps);
+    } else {
+      if (lead < 0 && !looped_) a = std::max(a, started_at_);  // nothing from before the start
+      if (a < b) schedule_track(ti, a, b, tps);
+    }
+  }
+}
+
+void Engine::schedule_track(int ti, double t0, double t1, double tps) {
+  const SnapTrack& t = snap_->tracks[size_t(ti)];
+  for (const SnapPlacement& pl : t.placements) {
+    if (pl.start >= t1) break;  // placements are sorted by start
+    double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
+    if (a >= b) continue;
+    // Into clip time, looping the clip.
+    const double len = pl.clip->length;
+    double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
+    double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
+    for (auto& seg : segments) {
+      if (seg[1] <= seg[0]) continue;
+      const auto& notes = pl.clip->notes;
+      auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
+                                 [](const Note& n, double s) { return n.start < s; });
+      for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
     }
   }
 }
@@ -961,6 +1028,8 @@ void Engine::render_block(float* out, int frames) {
       double t0 = tick_, t1 = anchor_tick_ + double(block_end - anchor_clock_) * tps;
       if (snap_->loop && t0 < snap_->loop_end && t1 >= snap_->loop_end) {
         schedule(t0, snap_->loop_end);
+        first_block_ = false;
+        looped_ = true;
         t1 = snap_->loop_start + (t1 - snap_->loop_end);
         anchor_tick_ = t1;
         anchor_clock_ = block_end;
@@ -968,6 +1037,7 @@ void Engine::render_block(float* out, int frames) {
       } else {
         schedule(t0, t1);
       }
+      first_block_ = false;
       tick_ = t1;
       elapsed_ += kSubBlock * tps;
     }
@@ -1046,6 +1116,10 @@ void Engine::render_block(float* out, int frames) {
         if (lv.id == kParamSendDelay) send_d = lv.value;
         if (lv.id == kParamSendReverb) send_r = lv.value;
       }
+      // A kit drum's own sends on top (zero for every other voice).
+      send_c = std::min(1.0f, send_c + v.send_add[0]);
+      send_d = std::min(1.0f, send_d + v.send_add[1]);
+      send_r = std::min(1.0f, send_r + v.send_add[2]);
       float pitch_offset = 0;
       for (int m = 0; m < kModulators; ++m) {
         const Modulator& mod = t.mods[m];
@@ -1108,6 +1182,16 @@ void Engine::render_block(float* out, int frames) {
         }
       }
       v.tone.process(vl, vr, n);
+      bool cut_done = false;
+      if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
+        for (int i = 0; i < n; ++i) {
+          const float g = float(std::max(0, v.cut_left - i - 1)) / float(kCutSamples);
+          vl[i] *= g;
+          vr[i] *= g;
+        }
+        v.cut_left = std::max(0, v.cut_left - n);
+        cut_done = v.cut_left == 0;
+      }
 
       // Mix. The macro oscillator is mono: equal-power pan. Samples are stereo: balance, plus
       // the kit slot's own pan.
@@ -1152,6 +1236,7 @@ void Engine::render_block(float* out, int frames) {
         if (finished || clock_ - v.started > uint64_t(kMaxRingSamples)) v.track = -1;  // free
       }
       if (v.instrument == InstrumentType::Sampler && v.done && grid_end) v.track = -1;
+      if (cut_done) v.track = -1;  // faded out after a cut: free
       if (grid_end) {
         v.last_peak = peak;
         peak = 0;
@@ -1195,7 +1280,7 @@ void Engine::render_block(float* out, int frames) {
 
     // Effects returns. They run every block (their tails keep ringing after a send goes to zero);
     // with nothing sent their output is exactly zero.
-    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, out + 2 * pos, n);
+    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, out + 2 * pos, n, snap_->bar_beats);
 
     // The sample browser's preview, straight to the output.
     if (preview_) {

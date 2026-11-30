@@ -69,6 +69,22 @@ class EditHistory {
   // Edits between begin_group() and end_group() undo together (moving several notes at once).
   void begin_group();
   void end_group();
+  // A held button's edits (A held to resize, B held to move): one group from the press until the
+  // gesture ends. Ending is idempotent, and the app ends it as soon as neither button is held, even
+  // when the view never saw the release (Select held, the view changed), so a later edit can't
+  // join it.
+  void begin_gesture() {
+    if (!gesture_) {
+      gesture_ = true;
+      begin_group();
+    }
+  }
+  void end_gesture() {
+    if (gesture_) {
+      gesture_ = false;
+      end_group();
+    }
+  }
 
   bool can_undo() const { return !undo_.empty(); }
   bool can_redo() const { return !redo_.empty(); }
@@ -78,6 +94,7 @@ class EditHistory {
     undo_.clear();
     redo_.clear();
     group_depth_ = 0;
+    gesture_ = false;
     last_mergeable_ = false;
     ++revision_;
   }
@@ -94,6 +111,7 @@ class EditHistory {
   Project& p_;
   std::vector<Group> undo_, redo_;
   int group_depth_ = 0;
+  bool gesture_ = false;
   bool open_group_started_ = false;
   bool last_mergeable_ = false;  // the last undo step is a single parameter change
   uint64_t revision_ = 0;

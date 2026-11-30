@@ -21,6 +21,7 @@ cp "$PKG/twill.png" "$APP/glyph/twill.png"  # mux_launch.sh's ICON
 cp "$BIN" "$APP/twill.aarch64"  # already stripped (the toolchain links with -s)
 chmod 755 "$APP/mux_launch.sh" "$APP/twill.aarch64"
 "$ROOT/tools/copy-licenses.sh" "$APP/licenses"
+"$ROOT/tools/copy-cheatsheet.sh" "$APP"
 # Archive Manager refuses a package with links in it.
 [ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
 

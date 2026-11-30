@@ -1,0 +1,113 @@
+// The cheat sheet's screenshots (Docs/cheatsheet/, tools/make-cheatsheet.sh): the demo song on each
+// screen, drawn without a display and written as PNG files.
+//
+//     twill_screens <folder>     writes arrange.png, roll.png, kit.png, synth.png and mix.png there
+#include <zlib.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "app/App.h"
+#include "gfx/Canvas.h"
+#include "platform/null/NullPlatform.h"
+
+namespace {
+
+using namespace twill;
+
+constexpr int kW = 1024, kH = 768;
+
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+  for (int s = 24; s >= 0; s -= 8) b.push_back(uint8_t(v >> s));
+}
+
+void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
+  put32(png, uint32_t(data.size()));
+  const size_t start = png.size();
+  png.insert(png.end(), type, type + 4);
+  png.insert(png.end(), data.begin(), data.end());
+  put32(png, uint32_t(crc32(0, png.data() + start, uInt(png.size() - start))));
+}
+
+bool write_png(const std::string& path, const uint32_t* argb, int w, int h) {
+  std::vector<uint8_t> raw;
+  raw.reserve(size_t(h) * (1 + 3 * size_t(w)));
+  for (int y = 0; y < h; ++y) {
+    raw.push_back(0);  // no filter
+    for (int x = 0; x < w; ++x) {
+      const uint32_t p = argb[size_t(y) * size_t(w) + size_t(x)];
+      raw.push_back(uint8_t(p >> 16));
+      raw.push_back(uint8_t(p >> 8));
+      raw.push_back(uint8_t(p));
+    }
+  }
+  uLongf size = compressBound(uLong(raw.size()));
+  std::vector<uint8_t> z(size);
+  if (compress2(z.data(), &size, raw.data(), uLong(raw.size()), 9) != Z_OK) return false;
+  z.resize(size);
+  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+  std::vector<uint8_t> ihdr;
+  put32(ihdr, uint32_t(w));
+  put32(ihdr, uint32_t(h));
+  ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});  // 8-bit RGB
+  chunk(png, "IHDR", ihdr);
+  chunk(png, "IDAT", z);
+  chunk(png, "IEND", {});
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+  return std::fclose(f) == 0 && ok;
+}
+
+struct Driver {
+  NullPlatform platform{kW, kH, 2.0f};
+  App app{platform};
+  Canvas canvas;
+  Driver() {
+    canvas.resize(kW, kH);
+    app.start();
+    step(0);
+  }
+  void step(uint32_t held) {
+    platform.set_held(held);
+    platform.advance_ms(16);
+    InputState in;
+    platform.poll_input(in);
+    app.frame(in, canvas);
+    canvas.take_dirty();
+  }
+  void tap(uint32_t button, uint32_t hold = 0) {
+    step(hold);
+    step(hold | button);
+    step(hold);
+  }
+  bool shot(const std::string& path) {
+    for (int i = 0; i < 4; ++i) step(0);
+    const bool ok = write_png(path, canvas.pixels(), kW, kH);
+    std::printf("%s %s\n", ok ? "wrote" : "could not write", path.c_str());
+    return ok;
+  }
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: twill_screens <folder>\n");
+    return 2;
+  }
+  const std::string out = argv[1];
+  Driver d;  // the demo song: drums (a kit) on track 1, bass on track 2
+  bool ok = d.shot(out + "/arrange.png");
+  d.tap(kRight, kSelect);
+  ok = d.shot(out + "/roll.png") && ok;
+  d.tap(kRight, kSelect);
+  ok = d.shot(out + "/kit.png") && ok;
+  d.tap(kDown, kSelect);
+  ok = d.shot(out + "/synth.png") && ok;
+  d.tap(kRight, kSelect);
+  ok = d.shot(out + "/mix.png") && ok;
+  return ok ? 0 : 1;
+}

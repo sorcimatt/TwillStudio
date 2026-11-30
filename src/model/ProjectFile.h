@@ -22,4 +22,11 @@ std::vector<uint8_t> save_project(const Project& p);
 // On failure returns false, leaves `out` untouched and puts a reason in `error`.
 bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error);
 
+// Sound presets and kits (.twillsound, .twillkit): a project file holding one track, its sound
+// (copy_sound()) and its name, with no clips. So they're read and written by the same code as
+// songs, and keep every setting a song does, in every version.
+std::vector<uint8_t> save_sound(const Track& t, const std::string& name);
+// The sound into `out` (its sound settings and name); false, with a reason, if it isn't one.
+bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error);
+
 }  // namespace twill
