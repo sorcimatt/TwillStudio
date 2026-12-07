@@ -307,7 +307,7 @@ jobs:
           ldd build/windows/twill.exe
           sh tools/copy-licenses.sh "$D/licenses"
           cp "$(cygpath -u "$MINGW_PREFIX")/share/licenses/SDL2/LICENSE.txt" "$D/licenses/LICENSE.sdl2.txt" 2>/dev/null || true
-          git log -1 --format='Twill Studio DX7 for Windows, commit %h (%cs)' > "$D/VERSION.txt"
+          echo "Twill Studio DX7 for Windows, commit ${GITHUB_SHA:0:7} (built $(date -u +%F))" > "$D/VERSION.txt"
           ls -la "$D"
 
       - uses: actions/upload-artifact@v4
