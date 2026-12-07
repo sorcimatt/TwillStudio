@@ -1117,6 +1117,15 @@ void Engine::start_workers(int count, void (*set_priority)(bool), const std::ato
 }
 
 namespace {
+// A short sleep while waiting for a helper. Windows sleeps at least a timer tick (1 to 15 ms, an
+// audio buffer or more), so there the core is only offered to other threads.
+inline void short_pause() {
+#ifdef _WIN32
+  std::this_thread::yield();
+#else
+  std::this_thread::sleep_for(std::chrono::microseconds(20));
+#endif
+}
 inline void cpu_relax() {
 #if defined(__aarch64__) || defined(__arm__)
   asm volatile("yield");
@@ -1221,7 +1230,7 @@ void Engine::render_jobs() {
   // can finish, rather than spin on.
   for (int spins = 0; job_done_.load(std::memory_order_acquire) < n_jobs_; ++spins) {
     if (spins < 4000) cpu_relax();
-    else std::this_thread::sleep_for(std::chrono::microseconds(20));
+    else short_pause();
   }
 }
 
@@ -1635,7 +1644,7 @@ void Engine::finish_plugin_task() {
     // A helper is playing it: as render_jobs waits for a voice.
     for (int spins = 0; plugin_task_state_.load(std::memory_order_acquire) != 3; ++spins) {
       if (spins < 4000) cpu_relax();
-      else std::this_thread::sleep_for(std::chrono::microseconds(20));
+      else short_pause();
     }
   }
   plugin_task_state_.store(0, std::memory_order_release);

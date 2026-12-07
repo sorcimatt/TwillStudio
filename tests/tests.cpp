@@ -45,6 +45,7 @@
 #include "model/Multisample.h"
 #include "engine/Sample.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks
+#include "stmlib/utils/random.h"
 #include "model/Edit.h"
 #include "model/ProjectFile.h"
 #include "platform/null/NullPlatform.h"
@@ -3790,6 +3791,21 @@ void test_fm_bank_file_compat() {
 // DX7 banks on helper threads: tracks playing two different bank files, a built-in bank, and the
 // noise engines (each voice its own noise) render the same with none, one and three helpers, and
 // the bank files are really what plays there.
+// Mutable's noise generator: one per thread (voices rendered on helpers seed their own), so a
+// helper's voice can't move the audio thread's.
+void test_random_per_thread() {
+  stmlib::Random::Seed(1234);
+  uint32_t other = 0;
+  std::thread t([&] {
+    stmlib::Random::Seed(99);
+    stmlib::Random::GetWord();
+    other = stmlib::Random::state();
+  });
+  t.join();
+  CHECK_MSG(stmlib::Random::state() == 1234, "the main thread's state is now %u", unsigned(stmlib::Random::state()));
+  CHECK(other == 99u * 1664525u + 1013904223u);
+}
+
 void test_fm_bank_worker_threads() {
   const uint8_t* bank2 = plaits::fm_patches_table[1];
   const uint8_t* bank3 = plaits::fm_patches_table[2];
@@ -6874,6 +6890,7 @@ int main(int argc, char** argv) {
       {"fm_bank_files", test_fm_bank_files},
       {"fm_bank_plays", test_fm_bank_plays},
       {"fm_bank_track", test_fm_bank_track},
+      {"random_per_thread", test_random_per_thread},
       {"fm_bank_worker_threads", test_fm_bank_worker_threads},
       {"fm_bank_file_compat", test_fm_bank_file_compat},
       {"app_fm_bank", test_app_fm_bank},
