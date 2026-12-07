@@ -1894,6 +1894,36 @@ void test_effect_automation() {
 
 // --- MIDI -----------------------------------------------------------------------------------
 
+// Windows' MIDI API hands each short message over packed in a word (status low): note on, a two-byte
+// program change without a stray byte, clock, pitch bend; system exclusive and bare data bytes are
+// refused. Packing is the reverse. A device's ports share one name (and one source id).
+void test_midi_short_messages() {
+  twill::MidiMessage m;
+  CHECK(twill::unpack_short_midi(0x00643C90u, m) && m.status == 0x90 && m.data1 == 60 && m.data2 == 100 && m.is_note_on());
+  CHECK(twill::unpack_short_midi(0x00003C80u, m) && m.is_note_off() && m.data1 == 60);
+  CHECK(twill::unpack_short_midi(0x00FF05C3u, m) && m.status == 0xC3 && m.data1 == 5 && m.data2 == 0 && m.size() == 2);
+  CHECK(twill::unpack_short_midi(0x000000F8u, m) && m.status == 0xF8 && m.size() == 1);
+  CHECK(twill::unpack_short_midi(0x004000E0u, m) && m.status == 0xE0 && m.data1 == 0 && m.data2 == 64);
+  CHECK(twill::unpack_short_midi(0x00007FB0u | (1u << 8), m) && m.data1 == 0x7F && m.data2 == 0);
+  CHECK(!twill::unpack_short_midi(0x00000040u, m));  // no status byte
+  CHECK(!twill::unpack_short_midi(0x000043F0u, m));  // system exclusive
+  for (uint32_t w : {0x00643C90u, 0x000005C3u, 0x000000F8u, 0x004000E0u, 0x00000AF3u, 0x00102030u | 0xB0u}) {
+    twill::MidiMessage a;
+    CHECK(twill::unpack_short_midi(w, a));
+    CHECK_MSG(twill::pack_short_midi(a) == (w & (a.size() == 1 ? 0xFFu : a.size() == 2 ? 0xFFFFu : 0xFFFFFFu)), "%08x", w);
+  }
+  twill::MidiMessage pc;
+  pc.status = 0xC0;
+  pc.data1 = 9;
+  pc.data2 = 99;  // not part of a program change: not sent
+  CHECK(twill::pack_short_midi(pc) == 0x09C0u);
+  CHECK(twill::midi_device_base_name("Oxygen Pro Mini") == "Oxygen Pro Mini");
+  CHECK(twill::midi_device_base_name("MIDIIN2 (Oxygen Pro Mini)") == "Oxygen Pro Mini");
+  CHECK(twill::midi_device_base_name("MIDIOUT3 (FM-1)") == "FM-1");
+  CHECK(twill::midi_device_base_name("MIDIIN (x)") == "MIDIIN (x)");  // no port number: a name of its own
+  CHECK(twill::midi_device_base_name("MIDIIN2 (open") == "MIDIIN2 (open");
+}
+
 void test_midi_parser() {
   twill::MidiParser p;
   std::vector<twill::MidiMessage> out;
@@ -4228,6 +4258,9 @@ void test_ui_output_boost() {
 // The battery from the kernel's power supplies: the supply of type Battery that reports a charge,
 // not the USB or mains ones beside it (a handheld's axp2202-usb has a type and nothing else).
 void test_power_supply() {
+#ifdef _WIN32
+  return;  // reads Linux's /sys/class/power_supply; Windows has no mkdtemp to fake one with
+#else
   auto write = [](const std::string& path, const std::string& text) {
     FILE* f = std::fopen(path.c_str(), "w");
     CHECK(f != nullptr);
@@ -4318,6 +4351,7 @@ void test_power_supply() {
   rmdir((root + "/axp2202-usb").c_str());
   rmdir((root + "/axp2202-battery").c_str());
   rmdir(root.c_str());
+#endif
 }
 
 // TWILL_BATTERY: "56", "56,charging" or "none"; anything else isn't a setting.
@@ -6613,6 +6647,7 @@ int main(int argc, char** argv) {
       {"delay_divisions", test_delay_divisions},
       {"effect_automation", test_effect_automation},
       {"midi_parser", test_midi_parser},
+      {"midi_short_messages", test_midi_short_messages},
       {"midi_out_track", test_midi_out_track},
       {"midi_clock_out", test_midi_clock_out},
       {"midi_out_cc", test_midi_out_cc},

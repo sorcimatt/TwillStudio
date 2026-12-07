@@ -32,6 +32,16 @@ class MidiParser {
   bool sysex_ = false;
 };
 
+// A short message packed in one 32-bit word, as Windows' MIDI API (WinMM) hands it over and takes
+// it: the status in the low byte, then the data bytes. Unpacking gives false for what isn't a whole
+// short message (no status byte, or the start of system exclusive); data bytes past the message's
+// size are cleared, so a program change doesn't carry a stray second byte.
+bool unpack_short_midi(uint32_t packed, MidiMessage& out);
+uint32_t pack_short_midi(const MidiMessage& m);
+// A device's name without the "MIDIIN2 (" ... ")" or "MIDIOUT3 (" ... ")" Windows puts round the second
+// and later ports of one device, so all of a device's ports (and its input and output) share a name.
+std::string midi_device_base_name(const std::string& name);
+
 // Every connected device, merged: messages from all inputs, sends to all outputs.
 class MidiPort {
  public:

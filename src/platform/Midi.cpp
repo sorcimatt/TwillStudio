@@ -1,5 +1,7 @@
 #include "platform/Midi.h"
 
+#include <cstring>
+
 namespace twill {
 
 namespace {
@@ -19,6 +21,34 @@ int data_bytes(uint8_t status) {
 }  // namespace
 
 int MidiMessage::size() const { return 1 + data_bytes(status); }
+
+bool unpack_short_midi(uint32_t packed, MidiMessage& out) {
+  const uint8_t status = uint8_t(packed & 0xFF);
+  if (!(status & 0x80) || status == 0xF0 || status == 0xF7) return false;
+  out = MidiMessage{};
+  out.status = status;
+  const int n = data_bytes(status);
+  if (n >= 1) out.data1 = uint8_t((packed >> 8) & 0x7F);
+  if (n >= 2) out.data2 = uint8_t((packed >> 16) & 0x7F);
+  return true;
+}
+
+uint32_t pack_short_midi(const MidiMessage& m) {
+  const int n = data_bytes(m.status);
+  return uint32_t(m.status) | (n >= 1 ? uint32_t(m.data1 & 0x7F) << 8 : 0u) | (n >= 2 ? uint32_t(m.data2 & 0x7F) << 16 : 0u);
+}
+
+std::string midi_device_base_name(const std::string& name) {
+  for (const char* prefix : {"MIDIIN", "MIDIOUT"}) {
+    const size_t len = std::strlen(prefix);
+    if (name.compare(0, len, prefix) != 0) continue;
+    size_t i = len;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+    if (i == len || name.compare(i, 2, " (") != 0 || name.back() != ')') continue;
+    return name.substr(i + 2, name.size() - i - 3);
+  }
+  return name;
+}
 
 void MidiParser::feed(const uint8_t* bytes, size_t n, std::vector<MidiMessage>& out) {
   for (size_t i = 0; i < n; ++i) {

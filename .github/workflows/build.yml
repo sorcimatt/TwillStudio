@@ -256,3 +256,50 @@ jobs:
           "$B" push twill.zip "$ITCH_GAME:portmaster" --userversion "$V"
           "$B" push TwillStudio.pak.zip "$ITCH_GAME:nextui-pak" --userversion "$V"
           "$B" push TwillStudio-TrimUI.zip "$ITCH_GAME:trimui-stock" --userversion "$V"
+
+  # The DX7 fork's Windows build (sorcimatt/TwillStudio, branch dx7-banks), for composing on a PC
+  # with a USB MIDI keyboard. Only when started by hand on that branch; it publishes nothing and
+  # nothing else waits for it. MinGW-w64 (MSYS2 UCRT64) with MSYS2's SDL2; the artifact is a folder
+  # with twill.exe, the DLLs it needs and the licences.
+  windows:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dx7-banks'
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-SDL2 zip
+
+      - name: Build
+        run: |
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/windows --target twill twill_tests
+
+      - name: Tests
+        run: ./build/windows/twill_tests.exe | tail -40
+
+      - name: Package
+        run: |
+          D=dist/TwillStudioDX7-Windows
+          mkdir -p "$D"
+          cp build/windows/twill.exe "$D/"
+          # The DLLs it loads from MSYS2 (SDL2 and what SDL2 needs), not Windows' own.
+          ldd build/windows/twill.exe | awk '$3 ~ /^\/ucrt64\// {print $3}' | sort -u | xargs -r -I{} cp {} "$D/"
+          ldd build/windows/twill.exe
+          sh tools/copy-licenses.sh "$D/licenses"
+          cp "$(cygpath -u "$MINGW_PREFIX")/share/licenses/SDL2/LICENSE.txt" "$D/licenses/LICENSE.sdl2.txt" 2>/dev/null || true
+          git log -1 --format='Twill Studio DX7 for Windows, commit %h (%cs)' > "$D/VERSION.txt"
+          ls -la "$D"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twill-windows
+          path: dist/TwillStudioDX7-Windows

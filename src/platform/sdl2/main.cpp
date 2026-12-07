@@ -132,6 +132,12 @@ int main(int, char**) {
   emscripten_set_main_loop_arg(web_frame, web, 0, false);
   return 0;
 #else
+#ifdef _WIN32
+  // A Windows app started from Explorer has nowhere for its log to go: TWILL_LOG_FILE (set by the
+  // launcher) names a file for it, as a handheld's launcher sends it to log.txt.
+  if (const char* log_file = std::getenv("TWILL_LOG_FILE"))
+    if (*log_file && std::freopen(log_file, "w", stderr)) std::setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
 #ifdef TWILL_SNDSTATION
   twill::SndstationPlatform platform;
 #else

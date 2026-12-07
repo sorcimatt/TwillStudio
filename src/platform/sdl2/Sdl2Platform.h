@@ -123,7 +123,12 @@ class Sdl2Platform : public Platform {
   uint32_t read_pad() const;
   // A mouse or a finger's event into pointer_, in display pixels (not on handhelds).
   void take_pointer(const SDL_Event& e);
-  std::string resolve(const char* path) const { return path[0] == '/' ? path : data_dir_ + path; }
+  std::string resolve(const char* path) const {
+#ifdef _WIN32
+    if (path[0] && path[1] == ':') return path;  // a drive letter: already absolute
+#endif
+    return path[0] == '/' ? path : data_dir_ + path;
+  }
 
   bool awake_held_ = false;  // keep_awake's files are in place
 #ifdef __linux__

@@ -20,6 +20,13 @@
 #include <algorithm>
 #include <chrono>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -28,6 +35,25 @@
 namespace twill {
 
 namespace {
+
+// One folder (its parent must be there). Windows' mkdir takes no permissions.
+int make_one_dir(const char* path) {
+#ifdef _WIN32
+  return mkdir(path);
+#else
+  return mkdir(path, 0755);
+#endif
+}
+
+// Puts `tmp` in place of `path`. Windows' rename won't replace a file that's there; MoveFileEx does,
+// in one step.
+bool replace_file(const char* tmp, const char* path) {
+#ifdef _WIN32
+  return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+  return std::rename(tmp, path) == 0;
+#endif
+}
 
 // The web build keeps its files in the browser's IndexedDB, mounted at /twill (web/pre.js). A
 // write lands in memory; this copies it to IndexedDB (web/pre.js runs one copy at a time).
@@ -191,8 +217,12 @@ bool Sdl2Platform::init() {
   char* pref = handheld_ || (own && *own) ? nullptr : SDL_GetPrefPath("Twill Studio", "Twill Studio");
   if (own && *own) {
     data_dir_ = own;
+#ifdef _WIN32
+    for (char& ch : data_dir_)
+      if (ch == '\\') ch = '/';  // one kind of separator, as the app's own paths use
+#endif
     if (data_dir_.back() != '/') data_dir_ += '/';
-    mkdir(data_dir_.c_str(), 0755);
+    make_one_dir(data_dir_.c_str());
   } else if (pref) {
     data_dir_ = pref;
     SDL_free(pref);
@@ -1101,7 +1131,7 @@ bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data
   bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
   ok = std::fflush(f) == 0 && ok;
   ok = std::fclose(f) == 0 && ok;
-  if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+  if (ok) ok = replace_file(tmp.c_str(), path.c_str());
   if (!ok) std::remove(tmp.c_str());
   if (ok) persist();
   return ok;
@@ -1133,7 +1163,7 @@ bool Sdl2Platform::make_dir(const char* path) {
     if (i == full.size() || full[i] == '/') {
       const std::string part = full.substr(0, i);
       struct stat st;
-      if (stat(part.c_str(), &st) != 0 && mkdir(part.c_str(), 0755) != 0) return false;
+      if (stat(part.c_str(), &st) != 0 && make_one_dir(part.c_str()) != 0) return false;
     }
   persist();
   return true;
