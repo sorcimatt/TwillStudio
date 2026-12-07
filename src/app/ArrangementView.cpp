@@ -70,6 +70,23 @@ void ArrangementView::go_home() {
   app_.invalidate(app_.content_rect());
 }
 
+void ArrangementView::cut() {
+  const int track = app_.track();
+  const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
+  if (pi < 0) {
+    app_.message("Nothing to cut: put the cursor on a clip");
+    return;
+  }
+  copy();
+  remove(track, pi);
+  app_.message_undoable("Cut the clip");
+}
+
+void ArrangementView::pan_by(int dx, int dy) {
+  const Layout l = layout();
+  scroll_by(l, -float(dy) / l.row_h, -float(dx) / l.bar_w);
+}
+
 void ArrangementView::duplicate_at_cursor() {
   const int track = app_.track();
   const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
@@ -766,6 +783,17 @@ void ArrangementView::draw(Canvas& c) {
 
 // The pointer.
 
+int ArrangementView::edge_at(int x, int y) const {
+  if (!app_.platform().computer()) return -1;
+  const Layout l = layout();
+  if (!l.headers.contains(x, y) || l.row_h <= 0) return -1;
+  const int k = int(std::lround(double(y - l.grid.y) / l.row_h));  // the nearest line between rows
+  const int line = l.grid.y + k * l.row_h;
+  if (k < 1 || std::abs(y - line) > int(app_.u(3))) return -1;
+  const int t = top_track_ + k - 1;
+  return t < int(app_.project().tracks.size()) ? t : -1;
+}
+
 int ArrangementView::track_at(const Layout& l, int y) const {
   if (y < l.grid.y || y >= l.grid.bottom()) return -1;
   const int t = top_track_ + (y - l.grid.y) / l.row_h;
@@ -950,7 +978,17 @@ void ArrangementView::pointer(const Gesture& g) {
     case Gesture::Press: {
       drag_ = Drag::None;
       grabbed_ = pressed_empty_ = false;
+      edge_row_ = -1;
       if (!content.contains(g.x, g.y)) return;
+      // A computer's mouse on a header's lower edge: a drag makes every track taller or shorter.
+      if (!g.touch() && g.button == 1 && g.taps == 1) {
+        const int t = edge_at(g.x, g.y);
+        if (t >= 0) {
+          edge_row_ = t - top_track_;
+          edge_h0_ = l.row_h;
+          return;
+        }
+      }
       if (l.ruler.contains(g.x, g.y)) {  // the cursor to that bar; playback too, if playing
         if (g.button != 1) return;
         cursor_bar_ = bar_at(l, g.x);
@@ -1028,7 +1066,9 @@ void ArrangementView::pointer(const Gesture& g) {
     case Gesture::DragStart:
       pressed_empty_ = false;
       if (!content.contains(g.start_x, g.start_y)) return;
-      if (grabbed_) {
+      if (edge_row_ >= 0) {
+        drag_ = Drag::RowSize;
+      } else if (grabbed_) {
         drag_ = grabbed_end_ ? Drag::Resize : Drag::Move;
         drag_x0_ = drag_x_ = g.start_x;
         drag_scroll0_ = scroll_bar_;
@@ -1040,6 +1080,18 @@ void ArrangementView::pointer(const Gesture& g) {
       return;
     case Gesture::Drag: {
       if (drag_ == Drag::Scroll) return scroll_by(l, -float(g.dy) / l.row_h, -float(g.dx) / l.bar_w);
+      if (drag_ == Drag::RowSize) {
+        // The edge follows the pointer: the rows above it share what it moved.
+        const float want = edge_h0_ + float(g.y - g.start_y) / float(edge_row_ + 1);
+        const int step = zoom_clamp(Zoom::ArrangeTall, zoom_step_for(app_.u(kRowH), want));
+        if (step != app_.zoom(Zoom::ArrangeTall) && app_.set_zoom(Zoom::ArrangeTall, step)) {
+          const Layout after = layout();
+          const int ntracks = int(app_.project().tracks.size());
+          top_track_ = std::min(top_track_, std::max(0, ntracks - std::max(1, after.grid.h / after.row_h)));
+          app_.invalidate(content);
+        }
+        return;
+      }
       if (drag_ != Drag::Move && drag_ != Drag::Resize) return;
       drag_x_ = g.x;
       return drag_to(l, g.x);
@@ -1048,6 +1100,7 @@ void ArrangementView::pointer(const Gesture& g) {
     case Gesture::Cancel:
       drag_ = Drag::None;
       grabbed_ = pressed_empty_ = false;
+      edge_row_ = -1;
       end_group();
       app_.invalidate(content);
       return;

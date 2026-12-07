@@ -28,6 +28,8 @@ class MixerView {
 
   void pointer(const Gesture& g);
   Rect cell_rect(int strip, int row) const;  // for the pointer's tests
+  // A computer's tooltip for what's under the mouse: a title, then words (empty: none).
+  std::vector<std::string> tooltip_at(int x, int y) const;
   int strip() const { return strip_; }
   int row() const { return row_; }
   static constexpr int kLevelRow = 0, kPanRow = 1, kMuteRow = 5, kSoloRow = 6;

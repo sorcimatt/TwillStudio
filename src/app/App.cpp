@@ -55,6 +55,11 @@ bool App::start() {
   for (int s : kUiSizes)
     if (std::atoi(setting("ui.size").c_str()) == s) ui_size_ = s;
   scale_ = platform_scale_ * float(ui_size_) / 100;
+  if (p_.computer() && !setting("ui.window").empty()) {  // the window where it was last time
+    p_.restore_window(setting("ui.window"));
+    platform_scale_ = p_.ui_scale();  // another screen may have another scaling
+    scale_ = platform_scale_ * float(ui_size_) / 100;
+  }
   if (int n = make_factory_sounds(p_)) p_.log("made %d factory sounds", n);
   std::vector<uint8_t> bytes;
   std::string error;
@@ -147,6 +152,11 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  // A computer's window opens where it was, next time.
+  if (p_.computer()) {
+    const std::string where = p_.window_placement();
+    if (!where.empty()) set_setting("ui.window", where);
+  }
   // For anyone reporting dropouts: the log says how close the audio came to its limit.
   p_.log("audio load: highest %.0f%%, %u blocks late", engine_->load_highest() * 100, unsigned(engine_->late_blocks()));
   autosave(true);
@@ -519,7 +529,9 @@ void App::message(const std::string& text, int seconds) {
   invalidate(hint_bar_);
 }
 
-void App::message_undoable(const std::string& text) { message(text + ": " + key_name("Sel+B") + " undoes", 4); }
+void App::message_undoable(const std::string& text) {
+  message(text + ": " + (p_.computer() ? std::string("Ctrl+Z") : key_name("Sel+B")) + " undoes", 4);
+}
 
 namespace {
 constexpr const char* kProjectsFolder = "projects";
@@ -832,19 +844,23 @@ void App::set_ui_size(int percent) {
   invalidate_all();
 }
 
+void App::step_ui_size(int by) {
+  const int n = int(sizeof kUiSizes / sizeof kUiSizes[0]);
+  int i = 0;
+  while (i < n && kUiSizes[i] != ui_size_) ++i;
+  i = std::max(0, std::min(n - 1, (i == n ? 2 : i) + by));
+  set_ui_size(kUiSizes[i]);
+  message("UI size " + std::to_string(ui_size_) + "%");
+}
+
 void App::command(Command c) {
   if (name_edit_) return;
   const bool roll = view_ == View::PianoRoll, arrange = view_ == View::Arrangement;
   // Shortcuts for the view's contents wait while a panel is open; the rest work anywhere.
   const bool view_free = !inspector_open() && !notice_open();
-  auto step_ui = [this](int by) {
-    const int n = int(sizeof kUiSizes / sizeof kUiSizes[0]);
-    int i = 0;
-    while (i < n && kUiSizes[i] != ui_size_) ++i;
-    i = std::max(0, std::min(n - 1, (i == n ? 2 : i) + by));
-    set_ui_size(kUiSizes[i]);
-    message("UI size " + std::to_string(ui_size_) + "%");
-  };
+  auto step_ui = [this](int by) { step_ui_size(by); };
+  // The mixer and the sound page have no zoom of their own: there, zooming is the UI size.
+  const bool page_zoom = view_ == View::Mixer || view_ == View::Instrument;
   switch (c) {
     case Command::Save:
       if (save_project_file()) message("Saved \"" + project_.name + "\"");
@@ -880,12 +896,17 @@ void App::command(Command c) {
       if (!view_free) break;
       const bool tall = c == Command::Taller || c == Command::Shorter;
       const int by = c == Command::Wider || c == Command::Taller ? 1 : -1;
+      if (page_zoom && !tall) step_ui(by);
       if (roll) roll_->zoom_by(tall, by);
       else if (arrange) arrangement_->zoom_by(tall, by);
       break;
     }
     case Command::ZoomReset:
       if (!view_free) break;
+      if (page_zoom && ui_size_ != 100) {
+        set_ui_size(100);
+        message("UI size 100%");
+      }
       if (roll) roll_->zoom_by(false, -zoom(Zoom::RollWide)), roll_->zoom_by(true, -zoom(Zoom::RollTall));
       else if (arrange) arrangement_->zoom_by(false, -zoom(Zoom::ArrangeWide)), arrangement_->zoom_by(true, -zoom(Zoom::ArrangeTall));
       break;
@@ -905,6 +926,12 @@ void App::command(Command c) {
     case Command::UiBigger: step_ui(1); break;
     case Command::UiSmaller: step_ui(-1); break;
     case Command::EraseBack: break;  // the name editor's (see handle_name_edit)
+    case Command::Cut:
+      if (!view_free) break;
+      history_.end_gesture();
+      if (roll) roll_->cut();
+      else if (arrange) arrangement_->cut();
+      break;
   }
 }
 
@@ -2132,6 +2159,8 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     handle_pointer();
   }
 
+  if (p_.computer() && !quit_menu_) update_hover(state.pointer, now);
+
   if (history_.revision() != last_revision_seen_) {
     last_revision_seen_ = history_.revision();
     last_edit_us_ = now;
@@ -2386,6 +2415,7 @@ void App::draw(Canvas& c) {
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
         if (notice_open()) draw_notice(c);
+        if (tooltip_shown()) draw_tooltip(c);
       }
       if (!strip.intersect(hint_bar_).empty()) draw_hint_bar(c);
     }
@@ -2652,6 +2682,105 @@ int App::draw_panel_frame(Canvas& c, const char* title) {
   const int rule_y = r.y + int(u(32));
   c.fill(Rect{r.x + int(u(8)), rule_y, r.w - int(u(16)), std::max(1, int(u(1)))}, theme_.text);
   return rule_y + int(u(4));
+}
+
+std::string App::with_keys(const std::string& help) const {
+  std::string text;
+  for (size_t i = 0; i < help.size(); ++i) {
+    const size_t close = help[i] == '{' ? help.find('}', i) : std::string::npos;
+    if (close == std::string::npos) {
+      text += help[i];
+      continue;
+    }
+    text += key_name(help.substr(i + 1, close - i - 1));
+    i = close;
+  }
+  return text;
+}
+
+std::vector<std::string> App::tooltip_at(int x, int y) {
+  if (!content_.contains(x, y) || inspector_open() || notice_open() || name_edit_) return {};
+  if (view_ == View::Mixer) return mixer_->tooltip_at(x, y);
+  if (view_ == View::Instrument) return instrument_->tooltip_at(x, y);
+  return {};
+}
+
+void App::hide_tooltip() {
+  if (tooltip_lines_.empty()) return;
+  tooltip_lines_.clear();
+  invalidate(tooltip_rect_);
+}
+
+void App::update_hover(const std::vector<PointerEvent>& events, uint64_t now) {
+  for (const PointerEvent& e : events) {
+    if (e.source != PointerEvent::Mouse) continue;
+    if (e.type == PointerEvent::Down) mouse_down_ = true;
+    if (e.type == PointerEvent::Up || e.type == PointerEvent::Cancel) mouse_down_ = false;
+    if (e.type == PointerEvent::Move && e.x == hover_x_ && e.y == hover_y_) continue;
+    if (e.type == PointerEvent::Move || e.type == PointerEvent::Wheel) hover_x_ = e.x, hover_y_ = e.y;
+    hover_us_ = now;
+    tooltip_tried_ = false;
+    hide_tooltip();
+  }
+  // The pointer's shape: up-and-down arrows on a track header's edge, which drags the tracks' height.
+  const bool edge = view_ == View::Arrangement && !inspector_open() && !notice_open() &&
+                    (arrangement_->sizing_rows() || (!mouse_down_ && arrangement_->edge_at(hover_x_, hover_y_) >= 0));
+  p_.set_cursor(edge ? Platform::Cursor::ResizeUpDown : Platform::Cursor::Arrow);
+  if (tooltip_tried_ || mouse_down_ || hover_x_ < 0 || now - hover_us_ < kTooltipUs) return;
+  tooltip_tried_ = true;  // once each time the mouse comes to rest
+  const std::vector<std::string> parts = tooltip_at(hover_x_, hover_y_);
+  if (parts.empty()) return;
+  // The title, then the rest wrapped to the box.
+  const Font& f = Font::get(FontFace::Regular, u(13));
+  const Font& tf = Font::get(FontFace::SemiBold, u(13));
+  const int pad = int(u(8)), max_w = int(u(280));
+  std::vector<std::string> lines{parts[0]};
+  for (size_t i = 1; i < parts.size(); ++i) {
+    std::string line, word;
+    auto place = [&] {
+      if (word.empty()) return;
+      const std::string with = line.empty() ? word : line + " " + word;
+      if (!line.empty() && f.measure(with.c_str()) > max_w - 2 * pad) {
+        lines.push_back(line);
+        line = word;
+      } else {
+        line = with;
+      }
+      word.clear();
+    };
+    for (char ch : parts[i]) {
+      if (ch == ' ') place();
+      else word += ch;
+    }
+    place();
+    if (!line.empty()) lines.push_back(line);
+  }
+  float w = tf.measure(lines[0].c_str());
+  for (size_t i = 1; i < lines.size(); ++i) w = std::max(w, f.measure(lines[i].c_str()));
+  const int line_h = int(u(18));
+  const int bw = std::min(content_.w, int(w) + 2 * pad), bh = int(lines.size()) * line_h + pad;
+  // Below and to the right of the pointer, kept inside the view.
+  int bx = hover_x_ + int(u(12)), by = hover_y_ + int(u(18));
+  if (bx + bw > content_.right()) bx = std::max(content_.x, content_.right() - bw);
+  if (by + bh > content_.bottom()) by = std::max(content_.y, hover_y_ - int(u(8)) - bh);
+  tooltip_lines_ = lines;
+  tooltip_rect_ = Rect{bx, by, bw + int(u(3)), bh + int(u(3))};  // with its shadow
+  invalidate(tooltip_rect_);
+}
+
+void App::draw_tooltip(Canvas& c) {
+  const Font& f = Font::get(FontFace::Regular, u(13));
+  const Font& tf = Font::get(FontFace::SemiBold, u(13));
+  const int pad = int(u(8)), line_h = int(u(18)), sh = int(u(3));
+  const Rect r{tooltip_rect_.x, tooltip_rect_.y, tooltip_rect_.w - sh, tooltip_rect_.h - sh};
+  c.fill(Rect{r.x + sh, r.y + sh, r.w, r.h}, theme_.text.with_alpha(40));
+  c.fill(r, theme_.panel);
+  c.stroke_rect(r, std::max(1, int(u(1))), theme_.text);
+  int y = r.y + pad / 2 + int(u(14));
+  for (size_t i = 0; i < tooltip_lines_.size(); ++i) {
+    c.text(i ? f : tf, r.x + pad, y, tooltip_lines_[i].c_str(), i ? theme_.text_secondary : theme_.text);
+    y += line_h;
+  }
 }
 
 void App::draw_notice(Canvas& c) {

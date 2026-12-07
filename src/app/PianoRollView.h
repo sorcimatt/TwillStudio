@@ -57,6 +57,8 @@ class PianoRollView {
   void zoom_by(bool tall, int steps, int at = -1);
   void go_home();
   void duplicate();
+  void cut();  // Ctrl + X: copy, then delete what was copied
+  void pan_by(int dx, int dy);  // a computer's middle-button drag: the view, by pixels
   void let_go();  // a key the pointer holds down: let go of (leaving the roll)
   int key_held() const { return key_held_; }
   // For tests: where a cell is drawn, a note, and the lane strip (empty when not shown).

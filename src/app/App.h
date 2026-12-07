@@ -125,6 +125,10 @@ class App {
   void command(Command c);
   // The mouse and keys on a computer: Menu > Help, and F1.
   void open_pc_help();
+  static constexpr uint64_t kTooltipUs = 600000;  // how long the mouse rests before a tooltip shows
+  bool tooltip_shown() const { return !tooltip_lines_.empty(); }
+  const std::vector<std::string>& tooltip_lines() const { return tooltip_lines_; }
+  std::string with_keys(const std::string& help) const;  // "{A}" as the player's button or key
   int track() const { return track_; }
   // Clipboards: notes (starts relative to the first) from the roll, and a clip from the arrangement.
   std::vector<Note>& note_clipboard() { return note_clipboard_; }
@@ -369,6 +373,21 @@ class App {
   enum class PanelDrag { None, Adjust, Scroll, Off } panel_drag_ = PanelDrag::Off;
   int panel_drag_row_ = -1;
   bool tap_acted_ = false;  // the last press did a row's job: its double click's second is dropped
+  void step_ui_size(int by);  // to the next UI size up (or down), saying so
+  float ui_wheel_ = 0;
+  // A computer's mouse resting on something: after a moment, a tooltip of what it is (the views'
+  // tooltip_at: a title line, then text to wrap). Hidden as soon as the mouse moves or is pressed.
+  void update_hover(const std::vector<PointerEvent>& events, uint64_t now);
+  void hide_tooltip();
+  void draw_tooltip(Canvas& c);
+  std::vector<std::string> tooltip_at(int x, int y);
+  int hover_x_ = -1, hover_y_ = -1;
+  uint64_t hover_us_ = 0;
+  bool mouse_down_ = false, tooltip_tried_ = false;
+  std::vector<std::string> tooltip_lines_;  // as drawn: wrapped; the first is the title
+  Rect tooltip_rect_;        // Ctrl + wheel on the mixer or the sound page: what's left below a step
+  bool pan_drag_ = false;  // a computer's middle button dragging the roll or the arrangement
+  bool pointer_computer(const Gesture& g);  // what only a computer's mouse does; true: taken
   bool press_was_selected_ = false;  // the row pressed was selected already (its tap may act)
   bool press_acted_ = false;         // the press did the row's job (its tap doesn't)
   float panel_drag_acc_ = 0, wheel_acc_ = 0;

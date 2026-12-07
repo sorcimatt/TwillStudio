@@ -34,4 +34,10 @@ inline int zoom_anchor(int start, int off, int old_w, int new_w) {
   return std::max(0, int(std::lround(at - double(off) / new_w)));
 }
 
+// The zoom step that makes a size `base` (at step 0) nearest to `want` pixels: dragging an edge.
+inline int zoom_step_for(float base, float want) {
+  if (base <= 0 || want <= 0) return 0;
+  return int(std::lround(4.0 * std::log2(double(want) / base)));
+}
+
 }  // namespace twill

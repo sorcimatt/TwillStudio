@@ -270,6 +270,29 @@ void MixerView::pointer(const Gesture& g) {
   }
 }
 
+std::vector<std::string> MixerView::tooltip_at(int x, int y) const {
+  const Layout l = layout();
+  int s, r;
+  if (!cell_at(l, x, y, s, r)) return {};
+  const Project& p = app_.project();
+  const bool master = is_master(s);
+  const std::string who = master ? std::string("Master") : p.tracks[size_t(s)].name;
+  if (y < row_y(l, kLevel)) {  // the strip's name
+    if (master) return {"Master", "The whole mix. Its effects (reverb, delay, chorus, compressor): X, or the Effects panel."};
+    return {who, app_.sound_summary(p.tracks[size_t(s)])};
+  }
+  if (!master && (r == kMute || r == kSolo)) {
+    const Track& t = p.tracks[size_t(s)];
+    if (r == kMute) return {who + ": mute " + (t.mute ? "on" : "off"), "Click to switch. A muted track is silent."};
+    return {who + ": solo " + (t.solo ? "on" : "off"), "Click to switch. While any track is soloed, only soloed tracks play."};
+  }
+  const ParamId id = param_at(s, r);
+  if (id == kParamNone) return {};
+  const float v = master ? p.mix.get(id) : p.track_param(s, id);
+  return {who + ": " + param_info(id)->name + " " + format_param(id, v),
+          "Drag or click to set it, the wheel to nudge it (Shift: more); right-click or double-click: back to the default."};
+}
+
 void MixerView::tick() {
   // Meters: rise at once, fall back slowly.
   const int n = int(app_.project().tracks.size());

@@ -1938,6 +1938,23 @@ Rect InstrumentView::bar_in(const Rect& rr) const {
   return Rect{rr.right() - int(app_.u(8)) - bw, rr.y + rr.h - int(app_.u(5)), bw, std::max(2, int(app_.u(2)))};
 }
 
+std::vector<std::string> InstrumentView::tooltip_at(int x, int y) {
+  if (browsing() || recorder_open_) return {};
+  std::vector<Row> list = rows();
+  const int i = row_at(int(list.size()), x, y);
+  if (i < 0) return {};
+  const Row& row = list[size_t(i)];
+  std::string title = row.label;
+  if (row.value) title += ": " + row.value();
+  std::vector<std::string> out{title};
+  if (row.param != kParamNone && param_info(row.param) && row.label != param_info(row.param)->name)
+    out.push_back(std::string("(") + param_info(row.param)->name + ")");
+  if (!row.help.empty()) out.push_back(app_.with_keys(row.help));
+  else if (row.adjust) out.push_back("Click to step it (Shift: back), drag across or turn the wheel over its bar to change it; right-click: reset.");
+  else if (row.press) out.push_back("Click to open it.");
+  return out;
+}
+
 int InstrumentView::row_at(int count, int x, int y) const {
   const Rect l = list_rect();
   const int row_h = int(app_.u(kRowH)), y0 = l.y + int(app_.u(4));

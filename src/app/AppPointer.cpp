@@ -23,6 +23,7 @@ void App::handle_pointer() {
              inspector_rect_.y, inspector_rect_.w, inspector_rect_.h, inspector_list_.y, inspector_row_h_,
              int(notice_open()), int(name_edit_));
     if (name_edit_) continue;
+    if (pointer_computer(g)) continue;
     if (notice_open()) {
       if (g.kind == Gesture::Press) {
         notice_title_.clear();
@@ -40,6 +41,32 @@ void App::handle_pointer() {
     if (pointer_top_bar(g)) continue;
     pointer_view(g);
   }
+}
+
+bool App::pointer_computer(const Gesture& g) {
+  if (!p_.computer() || g.touch()) return false;
+  // The middle button drags the roll or the arrangement about, and does nothing else.
+  if (g.kind != Gesture::Wheel && g.button == 3) {
+    const bool pans = (view_ == View::PianoRoll || view_ == View::Arrangement) && !inspector_open() && !notice_open();
+    if (g.kind == Gesture::DragStart) pan_drag_ = pans && content_.contains(g.start_x, g.start_y);
+    if (g.kind == Gesture::Drag && pan_drag_) {
+      if (view_ == View::PianoRoll) roll_->pan_by(g.dx, g.dy);
+      else if (view_ == View::Arrangement) arrangement_->pan_by(g.dx, g.dy);
+    }
+    if (g.kind == Gesture::DragEnd || g.kind == Gesture::Cancel) pan_drag_ = false;
+    return true;
+  }
+  // Ctrl + wheel on the mixer or the sound page: the UI size (they've no zoom of their own), never
+  // the slider under the pointer.
+  if (g.kind == Gesture::Wheel && g.ctrl && (view_ == View::Mixer || view_ == View::Instrument) && !inspector_open() &&
+      !notice_open()) {
+    ui_wheel_ += g.wheel_y;
+    const int steps = int(ui_wheel_);
+    ui_wheel_ -= float(steps);
+    if (steps) step_ui_size(steps > 0 ? 1 : -1);
+    return true;
+  }
+  return false;
 }
 
 void App::pointer_view(const Gesture& g) {

@@ -64,6 +64,8 @@ class InstrumentView {
   int browser_selection() const { return bsel_; }
   int kit_slot() const { return kit_slot_; }
   int find_row(const char* label);  // -1 if there's none
+  // A computer's tooltip for the setting under the mouse: its name and value, then what it's for.
+  std::vector<std::string> tooltip_at(int x, int y);
 
   // The sample recorder.
   bool recorder_open() const { return recorder_open_; }

@@ -22,6 +22,7 @@
 //   wheel, two fingers scroll (Shift + wheel: along the bars); a pinch zooms
 //   Ctrl + wheel       bars wider or narrower (about the pointer); Alt + wheel: tracks taller or
 //                      shorter (a computer's zoom: App::zoom, kept in settings.txt)
+//   a track header's lower edge, dragged (a computer's mouse): every track taller or shorter
 #pragma once
 #include <vector>
 
@@ -52,6 +53,8 @@ class ArrangementView {
   void zoom_by(bool tall, int steps, int at = -1);
   void go_home();
   void duplicate_at_cursor();
+  void cut();  // Ctrl + X: copy, then remove
+  void pan_by(int dx, int dy);  // a computer's middle-button drag: the view, by pixels
   // Where things are on screen, for the pointer's tests (empty when not shown).
   Rect bar_rect(int track, int bar) const;
   Rect header_rect(int track) const;
@@ -60,6 +63,10 @@ class ArrangementView {
   int top_track() const { return top_track_; }
   int scroll_bar() const { return scroll_bar_; }
   int bars_per_cell() const { return bars_per_cell_; }
+  // A computer's mouse over the lower edge of a track's header (to drag the tracks' height): the
+  // track, or -1.
+  int edge_at(int x, int y) const;
+  bool sizing_rows() const { return drag_ == Drag::RowSize || edge_row_ >= 0; }
 
  private:
   Tick bar_ticks() const;  // the song's bar, in ticks
@@ -99,7 +106,8 @@ class ArrangementView {
   int edge_bar_ = -1;
 
   // The pointer's drag: what it holds (the placement by its start, as it is now), and where from.
-  enum class Drag { None, Move, Resize, Scroll } drag_ = Drag::None;
+  enum class Drag { None, Move, Resize, Scroll, RowSize } drag_ = Drag::None;
+  int edge_row_ = -1, edge_h0_ = 0;  // RowSize: the visible row whose edge is held, and its height then
   bool grabbed_ = false, grabbed_end_ = false, pressed_empty_ = false, pointer_group_ = false;
   int drag_track_ = -1;
   Tick drag_start_ = 0, orig_start_ = 0, orig_length_ = 0;

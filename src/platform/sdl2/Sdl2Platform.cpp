@@ -1,4 +1,5 @@
 #include "platform/sdl2/Sdl2Platform.h"
+#include "platform/WindowPlacement.h"
 
 #include "platform/sdl2/AlsaCapture.h"
 #include "platform/sdl2/PowerSupply.h"
@@ -287,6 +288,7 @@ bool Sdl2Platform::init() {
     log("SDL_CreateWindow failed: %s", SDL_GetError());
     return false;
   }
+  note_normal_bounds();
   log("window open; starting the renderer");
   renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
   if (!renderer_) {
@@ -552,6 +554,17 @@ void Sdl2Platform::poll_input(InputState& out) {
       case SDL_TEXTINPUT:
         if (typing_) text_ += e.text.text;
         break;
+      case SDL_DROPFILE:  // a file dropped on a computer's window (SDL hands over its string)
+        if (e.drop.file) {
+          if (!handheld_) {
+            std::string path = e.drop.file;
+            for (char& ch : path)
+              if (ch == 92) ch = '/';  // Windows' backslashes
+            dropped_.push_back(path);
+          }
+          SDL_free(e.drop.file);
+        }
+        break;
       case SDL_CONTROLLERBUTTONDOWN:  // (not stick motion: a resting stick's noise would flip it)
         keyboard_last_ = false;
         break;
@@ -568,6 +581,9 @@ void Sdl2Platform::poll_input(InputState& out) {
         break;
       case SDL_WINDOWEVENT:
         if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) update_size();
+        if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_MOVED ||
+            e.window.event == SDL_WINDOWEVENT_RESTORED)
+          note_normal_bounds();
 #if SDL_VERSION_ATLEAST(2, 0, 18)
         // Moved to a screen with another scaling: the pixels per point change, not the size.
         if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) update_size();
@@ -593,6 +609,71 @@ void Sdl2Platform::poll_input(InputState& out) {
   commands_.clear();
   out.text.swap(text_);
   text_.clear();
+  out.dropped.swap(dropped_);
+  dropped_.clear();
+}
+
+namespace {
+#if defined(_WIN32)
+const char* const kWindowOs = "windows";
+#elif defined(__APPLE__)
+const char* const kWindowOs = "mac";
+#else
+const char* const kWindowOs = "linux";
+#endif
+}  // namespace
+
+void Sdl2Platform::set_cursor(Cursor c) {
+  if (handheld_ || c == cursor_) return;
+  cursor_ = c;
+  static SDL_Cursor* arrow = nullptr;
+  static SDL_Cursor* updown = nullptr;
+  SDL_Cursor*& cur = c == Cursor::ResizeUpDown ? updown : arrow;
+  if (!cur) cur = SDL_CreateSystemCursor(c == Cursor::ResizeUpDown ? SDL_SYSTEM_CURSOR_SIZENS : SDL_SYSTEM_CURSOR_ARROW);
+  if (cur) SDL_SetCursor(cur);
+}
+
+void Sdl2Platform::note_normal_bounds() {
+  if (handheld_ || !window_) return;
+  const uint32_t f = SDL_GetWindowFlags(window_);
+  if (f & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) return;
+  SDL_GetWindowPosition(window_, &normal_x_, &normal_y_);
+  SDL_GetWindowSize(window_, &normal_w_, &normal_h_);
+}
+
+std::string Sdl2Platform::window_placement() const {
+#ifdef __EMSCRIPTEN__
+  return "";
+#else
+  if (handheld_ || !window_ || normal_w_ <= 0 || normal_h_ <= 0) return "";
+  WindowPlacement p{normal_x_, normal_y_, normal_w_, normal_h_, (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) != 0};
+  return format_window_placement(kWindowOs, p);
+#endif
+}
+
+void Sdl2Platform::restore_window(const std::string& placement) {
+#ifndef __EMSCRIPTEN__
+  WindowPlacement p;
+  if (handheld_ || !window_ || !parse_window_placement(placement, kWindowOs, p)) return;
+  // The screens as they are now, less the taskbar, and less the title bar above the window's top.
+  int top = 0, left = 0, bottom = 0, right = 0;
+  SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+  std::vector<ScreenRect> screens;
+  for (int i = 0; i < SDL_GetNumVideoDisplays(); ++i) {
+    SDL_Rect r;
+    if (SDL_GetDisplayUsableBounds(i, &r) == 0 && r.w > 0 && r.h > 0)
+      screens.push_back(ScreenRect{r.x + left, r.y + top, std::max(1, r.w - left - right), std::max(1, r.h - top - bottom)});
+  }
+  if (!fit_window_placement(p, screens)) return;
+  SDL_SetWindowSize(window_, p.w, p.h);
+  SDL_SetWindowPosition(window_, p.x, p.y);
+  normal_x_ = p.x, normal_y_ = p.y, normal_w_ = p.w, normal_h_ = p.h;
+  if (p.maximised) SDL_MaximizeWindow(window_);
+  log("window put back at %d,%d, %dx%d%s", p.x, p.y, p.w, p.h, p.maximised ? ", maximised" : "");
+  update_size();
+#else
+  (void)placement;
+#endif
 }
 
 void Sdl2Platform::set_typing(bool on) {

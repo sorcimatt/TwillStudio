@@ -109,7 +109,16 @@ class NullPlatform : public Platform {
     commands.clear();
     out.text.swap(text);
     text.clear();
+    out.dropped.swap(dropped);
+    dropped.clear();
   }
+  std::vector<std::string> dropped;  // files dropped: handed over at the next poll
+  // The window, for tests: where it is (as a computer's would say), and what the app put back.
+  std::string placement, restored;
+  Cursor cursor = Cursor::Arrow;
+  void set_cursor(Cursor c) override { cursor = c; }
+  std::string window_placement() const override { return is_computer ? placement : std::string(); }
+  void restore_window(const std::string& p) override { restored = p; }
   void set_typing(bool on) override { typing = on; }
   std::string text;     // typed: handed over at the next poll
   bool typing = false;  // as the app last asked

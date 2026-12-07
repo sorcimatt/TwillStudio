@@ -112,6 +112,31 @@ void PianoRollView::go_home() {
   app_.invalidate(app_.content_rect());
 }
 
+void PianoRollView::cut() {
+  const Clip* clip = app_.open_clip();
+  const std::vector<uint32_t> ids = targets();
+  if (!clip || ids.empty()) {
+    app_.message("Nothing to cut: select notes, or put the cursor on one");
+    return;
+  }
+  const uint32_t cid = clip->id;  // (the clip may move as notes go)
+  copy();
+  EditHistory& h = app_.history();
+  h.begin_gesture();
+  for (uint32_t id : ids) {
+    h.remove_note(cid, id);
+    selection_.erase(std::remove(selection_.begin(), selection_.end(), id), selection_.end());
+  }
+  h.end_gesture();
+  app_.message_undoable(ids.size() == 1 ? "Cut 1 note" : "Cut " + std::to_string(ids.size()) + " notes");
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::pan_by(int dx, int dy) {
+  const Layout l = layout();
+  scroll_by(l, -float(dy) / l.row_h, -float(dx) / l.cell_w);
+}
+
 void PianoRollView::duplicate() {
   const Clip* clip = app_.open_clip();
   const std::vector<uint32_t> ids = targets();

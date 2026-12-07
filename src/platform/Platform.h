@@ -74,6 +74,7 @@ enum class Command : uint8_t {
   UiBigger,   // Ctrl + Shift + plus: everything bigger
   UiSmaller,  // Ctrl + Shift + minus
   EraseBack,  // Backspace while typing a name: the letter before the cursor
+  Cut,        // Ctrl + X: copy, then delete
 };
 
 struct InputState {
@@ -82,6 +83,7 @@ struct InputState {
   std::vector<PointerEvent> pointer;  // in the order they happened
   std::vector<Command> commands;      // keyboard shortcuts, in the order they were typed
   std::string text;                   // typed while set_typing(true): UTF-8, as typed
+  std::vector<std::string> dropped;   // files dropped on a computer's window: full paths, with '/'
 };
 
 // Called on the audio thread with interleaved stereo float frames to fill.
@@ -168,6 +170,13 @@ class Platform {
   // buttons; Enter is A (done), Esc is B (cancel), Delete is Y (the letter under the cursor), Tab
   // is X (a made-up or the next part name), Backspace is Command::EraseBack, the arrows stay arrows.
   virtual void set_typing(bool on) { (void)on; }
+  // A computer's window: where it is now, for next time (see platform/WindowPlacement.h; "" where
+  // there's no window to keep), and put back there when the app starts.
+  virtual std::string window_placement() const { return ""; }
+  // A computer's mouse pointer: the arrow, or the up-and-down arrows over an edge that drags.
+  enum class Cursor : uint8_t { Arrow, ResizeUpDown };
+  virtual void set_cursor(Cursor c) { (void)c; }
+  virtual void restore_window(const std::string& placement) { (void)placement; }
 
   // Files. A path is relative to the app's data folder unless it starts with '/'. write_file
   // replaces the file whole or not at all.

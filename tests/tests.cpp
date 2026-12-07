@@ -45,6 +45,7 @@
 #include "model/Multisample.h"
 #include "engine/Sample.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks
+#include "platform/WindowPlacement.h"
 #include "stmlib/utils/random.h"
 #include "model/Edit.h"
 #include "model/ProjectFile.h"
@@ -5420,6 +5421,38 @@ void test_ui_pointer_double_click_opens_once() {
 
 // A computer's zoom (ViewZoom.h): step 0 is the handheld's size, four steps double it; zooming about
 // a point keeps what was under it there, to the nearest whole unit.
+// The window kept between runs: written and read back, only this system's, and moved onto the
+// screens there are now.
+void test_window_placement_maths() {
+  twill::WindowPlacement p{100, 50, 1200, 800, true};
+  const std::string s = twill::format_window_placement("windows", p);
+  CHECK(s == "windows:100,50,1200,800,1");
+  twill::WindowPlacement q;
+  CHECK(twill::parse_window_placement(s, "windows", q) && q.x == 100 && q.y == 50 && q.w == 1200 && q.h == 800 && q.maximised);
+  CHECK(!twill::parse_window_placement(s, "linux", q));                    // the other PC version's
+  CHECK(!twill::parse_window_placement("windows:1,2,100,80,0", "windows", q));  // too small to use
+  CHECK(!twill::parse_window_placement("windows:junk", "windows", q));
+  CHECK(!twill::parse_window_placement("", "windows", q));
+  // On the screen: unchanged. Partly off: moved on. Too big: made to fit. Its screen unplugged: onto
+  // the one there is.
+  const std::vector<twill::ScreenRect> one{{0, 0, 1920, 1160}};
+  twill::WindowPlacement a{100, 50, 1200, 800, false};
+  CHECK(twill::fit_window_placement(a, one) && a.x == 100 && a.y == 50 && a.w == 1200 && a.h == 800);
+  twill::WindowPlacement b{1500, 900, 1200, 800, false};
+  CHECK(twill::fit_window_placement(b, one) && b.x == 720 && b.y == 360 && b.w == 1200);
+  twill::WindowPlacement c{0, 0, 4000, 3000, false};
+  CHECK(twill::fit_window_placement(c, one) && c.w == 1920 && c.h == 1160 && c.x == 0 && c.y == 0);
+  twill::WindowPlacement d{2500, 100, 1000, 700, false};  // was on a second screen, to the right
+  CHECK(twill::fit_window_placement(d, one) && d.x == 920 && d.y == 100);
+  const std::vector<twill::ScreenRect> two{{0, 0, 1920, 1160}, {1920, 0, 2560, 1400}};
+  twill::WindowPlacement e{2500, 100, 1000, 700, false};
+  CHECK(twill::fit_window_placement(e, two) && e.x == 2500 && e.y == 100);
+  CHECK(!twill::fit_window_placement(e, {}));
+  // Dragging an edge: the zoom step nearest the size wanted.
+  CHECK(twill::zoom_step_for(46, 46) == 0 && twill::zoom_step_for(46, 92) == 4 && twill::zoom_step_for(46, 23) == -4);
+  CHECK(twill::zoom_step_for(46, 0) == 0);
+}
+
 void test_view_zoom_maths() {
   using twill::Zoom;
   CHECK(twill::zoom_factor(0) == 1.0f);
@@ -5570,6 +5603,136 @@ void test_ui_pc_zoom_and_keys() {
 
 // The handheld: no "UI size" or "Mouse and keys" rows, and its layout at zoom 0 whatever happens
 // (it has no Ctrl key, so no zoom ever comes).
+// More a computer's mouse does: Ctrl + X cuts (roll and arrangement); the middle button drags the
+// view about; a track header's lower edge drags every track taller (the pointer's shape says so);
+// Ctrl + wheel on the mixer is the UI size, not the slider; a moment's rest shows a tooltip on the
+// mixer and the sound page; the window is kept for next time.
+void test_ui_pc_mouse_more() {
+  using twill::Command;
+  using twill::Zoom;
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  auto cmd = [&](Command c) {
+    ui.platform.commands.push_back(c);
+    ui.step(0);
+  };
+  auto move = [&](int x, int y) {
+    ui.pointer(twill::PointerEvent::Move, x, y);
+    ui.step(0);
+  };
+  auto rest = [&] {
+    for (int i = 0; i < 45; ++i) ui.step(0);  // 720 ms
+  };
+
+  // The roll: a note clicked, cut, back with Undo.
+  ui.tap(twill::kRight, twill::kSelect);
+  ui.step(0);
+  twill::PianoRollView& roll = ui.app.roll();
+  const size_t notes = ui.clip().notes.size();
+  const twill::Note first = ui.clip().notes.front();
+  ui.click(roll.cell_rect(first.start, first.pitch));
+  cmd(Command::Cut);
+  CHECK(ui.clip().notes.size() == notes - 1 && ui.app.note_clipboard().size() == 1);
+  CHECK(ui.app.message_text() == "Cut 1 note: Ctrl+Z undoes");
+  cmd(Command::Undo);
+  CHECK(ui.clip().notes.size() == notes);
+
+  // The arrangement.
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.step(0);
+  twill::ArrangementView& arr = ui.app.arrangement();
+  const auto& placements = ui.app.project().tracks[0].arrangement;
+  const size_t clips = placements.size();
+  CHECK(clips > 0);
+  const int bar0 = int(placements.front().start / ui.app.project().bar_ticks());
+  ui.click(arr.bar_rect(0, bar0));
+  cmd(Command::Cut);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == clips - 1 && ui.app.clip_clipboard().id != 0);
+  cmd(Command::Undo);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == clips);
+
+  // The middle button: the bars scroll, nothing is made.
+  const twill::Rect b2 = arr.bar_rect(0, 2);
+  const int scroll = arr.scroll_bar();
+  ui.pointer(twill::PointerEvent::Down, b2.x + b2.w * 3, b2.y + 4, 3);
+  ui.step(0);
+  for (int i = 1; i <= 6; ++i) {
+    ui.pointer(twill::PointerEvent::Move, b2.x + b2.w * 3 - i * b2.w / 2, b2.y + 4, 3);
+    ui.step(0);
+  }
+  ui.pointer(twill::PointerEvent::Up, b2.x, b2.y + 4, 3);
+  ui.step(0);
+  CHECK(arr.scroll_bar() == scroll + 3);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == clips && !ui.app.inspector_open());
+  cmd(Command::Home);
+
+  // A header's lower edge: the pointer's shape there; dragged down, every track taller; no panel.
+  const twill::Rect h0 = arr.header_rect(0);
+  const int ex = h0.x + h0.w / 2, ey = h0.bottom() - 1;
+  CHECK(arr.edge_at(ex, ey) == 0 && arr.edge_at(ex, h0.y + h0.h / 2) == -1);
+  move(ex, ey);
+  CHECK(ui.platform.cursor == twill::Platform::Cursor::ResizeUpDown);
+  ui.drag(ex, ey, ex, ey + h0.h);
+  CHECK(ui.app.zoom(Zoom::ArrangeTall) == 4 && arr.header_rect(0).h > h0.h * 3 / 2);
+  CHECK(!ui.app.inspector_open() && ui.app.setting("view.arrange_tall") == "4");
+  move(ex, arr.header_rect(0).y + 4);
+  CHECK(ui.platform.cursor == twill::Platform::Cursor::Arrow);
+  cmd(Command::ZoomReset);
+  CHECK(ui.app.zoom(Zoom::ArrangeTall) == 0);
+
+  // The mixer: Ctrl + wheel over a fader is the UI size; the fader stays. Ctrl + plus too; Ctrl + 0.
+  ui.app.show(twill::App::View::Mixer);
+  ui.step(0);
+  twill::MixerView& mixer = ui.app.mixer();
+  const twill::Rect lv = mixer.cell_rect(0, twill::MixerView::kLevelRow);
+  const float level = ui.app.project().tracks[0].level;
+  twill::PointerEvent w;
+  w.type = twill::PointerEvent::Wheel;
+  w.x = lv.x + lv.w / 2;
+  w.y = lv.y + lv.h / 2;
+  w.wheel_y = 1;
+  w.ctrl = true;
+  ui.platform.pointer.push_back(w);
+  ui.step(0);
+  CHECK(ui.app.ui_size() == 110 && ui.app.project().tracks[0].level == level);
+  cmd(Command::Narrower);
+  CHECK(ui.app.ui_size() == 100);
+  cmd(Command::Wider);
+  cmd(Command::ZoomReset);
+  CHECK(ui.app.ui_size() == 100);
+
+  // A tooltip: the mouse at rest on the pan slider; gone when it moves.
+  const twill::Rect pan = mixer.cell_rect(0, twill::MixerView::kPanRow);
+  move(pan.x + pan.w / 2, pan.y + pan.h / 2);
+  CHECK(!ui.app.tooltip_shown());
+  rest();
+  CHECK(ui.app.tooltip_shown() && ui.app.tooltip_lines()[0].find("Pan") != std::string::npos);
+  move(pan.x + pan.w / 2 + 5, pan.y + pan.h / 2);
+  CHECK(!ui.app.tooltip_shown());
+  // And on the sound page, on a setting.
+  ui.app.show(twill::App::View::Instrument);
+  ui.step(0);
+  const twill::Rect row = ui.app.instrument().row_rect(1);
+  move(row.x + row.w / 3, row.y + row.h / 2);
+  rest();
+  CHECK(ui.app.tooltip_shown() && ui.app.tooltip_lines().size() >= 2);
+  // Not over a panel.
+  ui.pointer(twill::PointerEvent::Down, row.x + row.w / 3, row.y + row.h / 2);
+  ui.step(0);
+  CHECK(!ui.app.tooltip_shown());
+  ui.pointer(twill::PointerEvent::Up, row.x + row.w / 3, row.y + row.h / 2);
+  ui.step(0);
+
+  // The window: where it is, kept when the app stops, put back at the next start.
+  ui.platform.placement = "linux:10,20,800,600,1";
+  ui.app.stop();
+  CHECK(ui.app.setting("ui.window") == "linux:10,20,800,600,1");
+  twill::App again{ui.platform};
+  again.start();
+  CHECK(ui.platform.restored == "linux:10,20,800,600,1");
+  again.stop();
+}
+
 // A name on a computer is typed: the editor asks for typing, letters go in at the cursor, Backspace
 // takes the one before, other characters are left out, Enter (A) keeps the name; closing the
 // editor stops the typing.
@@ -5611,6 +5774,40 @@ void test_ui_handheld_no_pc_rows() {
   ui.platform.is_computer = false;
   for (int z = 0; z < int(twill::Zoom::kCount); ++z) CHECK(ui.app.zoom(twill::Zoom(z)) == 0);
   CHECK(ui.app.ui_size() == 100);
+
+  // Nor any of the rest a computer's mouse does: no tooltip, no edge to drag, the wheel moves the
+  // slider under it with Ctrl held too, no window kept, files dropped are left alone.
+  ui.app.show(twill::App::View::Mixer);
+  ui.step(0);
+  const twill::Rect pan = ui.app.mixer().cell_rect(0, twill::MixerView::kPanRow);
+  ui.pointer(twill::PointerEvent::Move, pan.x + pan.w / 2, pan.y + pan.h / 2);
+  for (int i = 0; i < 45; ++i) ui.step(0);
+  CHECK(!ui.app.tooltip_shown());
+  const twill::Rect lv = ui.app.mixer().cell_rect(0, twill::MixerView::kLevelRow);
+  const float level = ui.app.project().tracks[0].level;
+  twill::PointerEvent w;
+  w.type = twill::PointerEvent::Wheel;
+  w.x = lv.x + lv.w / 2;
+  w.y = lv.y + lv.h / 2;
+  w.wheel_y = -1;
+  w.ctrl = true;
+  ui.platform.pointer.push_back(w);
+  ui.step(0);
+  CHECK(ui.app.ui_size() == 100 && ui.app.project().tracks[0].level < level);
+  ui.app.show(twill::App::View::Arrangement);
+  ui.step(0);
+  const twill::Rect h0 = ui.app.arrangement().header_rect(0);
+  CHECK(ui.app.arrangement().edge_at(h0.x + 4, h0.bottom() - 1) == -1);
+  ui.drag(h0.x + 4, h0.bottom() - 1, h0.x + 4, h0.bottom() + h0.h);
+  CHECK(ui.app.zoom(twill::Zoom::ArrangeTall) == 0 && ui.platform.cursor == twill::Platform::Cursor::Arrow);
+  const std::string song = ui.app.project().name;
+  ui.platform.dropped.push_back("/null/elsewhere/Some song.twill");
+  ui.platform.dropped.push_back("/null/elsewhere/A bank.syx");
+  ui.step(0);
+  CHECK(ui.app.project().name == song && ui.platform.files.count("banks/A bank.syx") == 0);
+  ui.platform.placement = "linux:10,20,800,600,1";
+  ui.app.stop();
+  CHECK(ui.app.setting("ui.window").empty());
 }
 
 // The pointer in the piano roll: a click on an empty cell adds a note at once, a drag from its end
@@ -7200,6 +7397,8 @@ int main(int argc, char** argv) {
       {"ui_pc_zoom_and_keys", test_ui_pc_zoom_and_keys},
       {"ui_handheld_no_pc_rows", test_ui_handheld_no_pc_rows},
       {"ui_pc_typing_names", test_ui_pc_typing_names},
+      {"ui_pc_mouse_more", test_ui_pc_mouse_more},
+      {"window_placement_maths", test_window_placement_maths},
       {"ui_pointer_roll", test_ui_pointer_roll},
       {"ui_touch_roll", test_ui_touch_roll},
       {"ui_pointer_arrangement", test_ui_pointer_arrangement},
