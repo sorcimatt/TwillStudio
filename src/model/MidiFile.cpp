@@ -54,7 +54,13 @@ void end_of_track(std::vector<uint8_t>& out, uint32_t delta = 0) {
 std::vector<SongNote> song_notes(const Project& p, int track) {
   std::vector<SongNote> out;
   if (track < 0 || track >= int(p.tracks.size())) return out;
-  for (const Placement& pl : p.tracks[size_t(track)].arrangement) {
+  const Track& t = p.tracks[size_t(track)];
+  // As the engine plays them (Engine::schedule): swung, the track's own swing or the song's, each
+  // note's end swung too; then moved by the track's Timing, early or late, none before the start.
+  const int swing = t.swing == kSwingSong ? p.swing : t.swing;
+  const Tick unit = swing_unit(p.swing_grid), bar = p.bar_ticks();
+  const double shift = t.timing_ms * 0.001 * std::max(1.0f, p.tempo) / 60.0 * kTicksPerQuarter;
+  for (const Placement& pl : t.arrangement) {
     const Clip* clip = p.find_clip(pl.clip_id);
     if (!clip || clip->length <= 0 || pl.length <= 0) continue;
     const Tick end = pl.start + pl.length;
@@ -64,9 +70,12 @@ std::vector<SongNote> song_notes(const Project& p, int track) {
       int64_t at = int64_t(pl.start) - pl.offset + n.start;
       if (at < pl.start) at += (int64_t(pl.start) - at + clip->length - 1) / clip->length * clip->length;
       for (; at < end; at += clip->length) {
+        const Tick length = std::max<Tick>(1, std::min<Tick>(n.length, Tick(end - at)));
+        const double from = swing_tick(double(at), swing, unit, bar) + shift;
+        const double to = swing_tick(double(at + length), swing, unit, bar) + shift;
         SongNote s;
-        s.start = Tick(at);
-        s.length = std::max<Tick>(1, std::min<Tick>(n.length, Tick(end - at)));
+        s.start = Tick(std::max(0.0, std::round(from)));
+        s.length = std::max<Tick>(1, Tick(std::lround(to - std::max(0.0, from))));
         s.pitch = n.pitch;
         s.velocity = n.velocity;
         out.push_back(s);
@@ -132,7 +141,9 @@ std::vector<uint8_t> make_midi_file(const Project& p, int max_tracks) {
   put_meta(conductor, 0x51, std::string{char(us_per_quarter >> 16), char(us_per_quarter >> 8), char(us_per_quarter)});
   int den_pow = 0;
   while ((1 << den_pow) < p.time_sig_den && den_pow < 7) ++den_pow;
-  put_meta(conductor, 0x58, std::string{char(p.time_sig_num), char(den_pow), char(24), char(8)});
+  // A metronome click on each beat (24 MIDI clocks a quarter), eight 32nds a quarter.
+  const int clocks = std::max(1, 96 / std::max(1, p.time_sig_den));
+  put_meta(conductor, 0x58, std::string{char(p.time_sig_num), char(den_pow), char(clocks), char(8)});
   end_of_track(conductor);
 
   std::vector<uint8_t> out;

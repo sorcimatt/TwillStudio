@@ -3708,6 +3708,55 @@ void test_fm_bank_plays() {
   CHECK(std::isfinite(tail));
 }
 
+// Songs go both ways between this build and the official one: a song with a DX7 bank keeps 0.9.6's
+// swing, time signature and Timing next to the bank's own chunk (FMBK); a build that doesn't know
+// FMBK skips it (as any unknown chunk) and loads the rest; and a song saved without one (as the
+// official app saves) loads with the engine's built-in bank.
+void test_fm_bank_file_compat() {
+  twill::Project p = make_project(2, 4 * Q, 4 * Q);
+  p.set_time_signature(5, 4);
+  p.swing = 62;
+  p.swing_grid = twill::SwingGrid::Eighths;
+  p.tracks[0].instrument = twill::InstrumentType::Macro;
+  p.tracks[0].macro.engine = 3;
+  p.tracks[0].fm_bank = "banks/rom1a.syx";
+  p.tracks[0].timing_ms = -30;
+  p.tracks[1].swing = twill::kSwingStraight;
+  const std::vector<uint8_t> bytes = twill::save_project(p);
+  auto same_music = [&](const twill::Project& q) {
+    return q.time_sig_num == 5 && q.time_sig_den == 4 && q.swing == 62 && q.swing_grid == twill::SwingGrid::Eighths &&
+           q.tracks.size() == 2 && q.tracks[0].timing_ms == -30 && q.tracks[0].macro.engine == 3 &&
+           q.tracks[1].swing == twill::kSwingStraight && q.tracks[0].arrangement.size() == 1 && q.clips.size() == p.clips.size();
+  };
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err));
+  CHECK(same_music(back) && back.tracks[0].fm_bank == "banks/rom1a.syx" && back.tracks[1].fm_bank.empty());
+  // Find the FMBK chunk: its tag, then its length (little-endian), then the body.
+  const char tag[] = "FMBK";
+  auto it = std::search(bytes.begin(), bytes.end(), tag, tag + 4);
+  CHECK(it != bytes.end());
+  if (it == bytes.end()) return;
+  const size_t at = size_t(it - bytes.begin());
+  uint32_t len = 0;
+  std::memcpy(&len, &bytes[at + 4], 4);
+  CHECK(at + 8 + len <= bytes.size());
+  // A build that doesn't know the chunk: the same file with the tag unknown.
+  std::vector<uint8_t> unknown = bytes;
+  std::memcpy(&unknown[at], "ZZZZ", 4);
+  twill::Project other;
+  CHECK(twill::load_project(unknown.data(), unknown.size(), other, err));
+  CHECK(same_music(other) && other.tracks[0].fm_bank.empty());
+  // Saved without it, as the official app saves: loads, on the built-in bank.
+  std::vector<uint8_t> official(bytes.begin(), bytes.begin() + long(at));
+  official.insert(official.end(), bytes.begin() + long(at + 8 + len), bytes.end());
+  twill::Project theirs;
+  CHECK(twill::load_project(official.data(), official.size(), theirs, err));
+  CHECK(same_music(theirs) && theirs.tracks[0].fm_bank.empty());
+  // And saved again here, it's the official file plus nothing (no bank, no FMBK).
+  CHECK(twill::save_project(theirs) == official);
+}
+
 // A track's bank file: in the snapshot (macro tracks only), in renders, in the project file, and
 // in undo's comparison; Harmonics names the patch it picks.
 void test_fm_bank_track() {
@@ -3901,6 +3950,49 @@ void test_midi_file() {
   // Nothing in the arrangement: no file.
   for (auto& t : p.tracks) t.arrangement.clear();
   CHECK(twill::make_midi_file(p).empty());
+}
+
+// The MIDI file plays as the song does: swung (the song's swing or the track's own), moved by a
+// track's Timing, and with the song's time signature.
+void test_midi_file_groove() {
+  twill::Project p = make_project(2, 4 * Q, 4 * Q);
+  p.tempo = 120;
+  const Tick s16 = Q / 4;
+  p.clips[0].notes = {note_at(0, 60, s16), note_at(s16, 62, s16), note_at(2 * s16, 64, s16), note_at(3 * s16, 65, s16)};
+  p.clips[1].notes = p.clips[0].notes;
+  // Straight: as written.
+  std::vector<twill::SongNote> a = twill::song_notes(p, 0);
+  CHECK(a.size() == 4 && a[1].start == s16 && a[1].length == s16);
+  // Song swing 66% on 16ths: every second 16th later, its length shorter, the next on time.
+  p.swing = 66;
+  p.swing_grid = twill::SwingGrid::Sixteenths;
+  const Tick unit = twill::swing_unit(p.swing_grid);
+  const Tick swung = Tick(std::lround(twill::swing_tick(double(s16), 66, unit, p.bar_ticks())));
+  CHECK(swung > s16 && swung < 2 * s16);
+  a = twill::song_notes(p, 0);
+  CHECK_MSG(a.size() == 4 && a[0].start == 0 && a[1].start == swung && a[2].start == 2 * s16, "%d", a.size() > 1 ? a[1].start : -1);
+  if (a.size() == 4) CHECK(a[1].length == 2 * s16 - swung && a[0].length == swung);
+  // A track that plays straight whatever the song does.
+  p.tracks[1].swing = twill::kSwingStraight;
+  std::vector<twill::SongNote> b = twill::song_notes(p, 1);
+  CHECK(b.size() == 4 && b[1].start == s16);
+  // Timing: 100 ms early at 120 BPM is a fifth of a quarter; a note at the very start stays there.
+  p.swing = twill::kSwingStraight;
+  p.tracks[1].timing_ms = -100;
+  b = twill::song_notes(p, 1);
+  const Tick early = Q / 5;
+  CHECK_MSG(b.size() == 4 && b[0].start == 0 && b[1].start == s16 - early && b[3].start == 3 * s16 - early,
+            "%d", b.size() > 1 ? b[1].start : -1);
+  if (b.size() == 4) CHECK(b[0].length == s16 - early && b[1].length == s16);
+  p.tracks[1].timing_ms = 100;  // late
+  b = twill::song_notes(p, 1);
+  CHECK(b.size() == 4 && b[0].start == early && b[3].start == 3 * s16 + early);
+  // 7/8: the time signature event says 7 eighths, a click every eighth (12 MIDI clocks).
+  p.set_time_signature(7, 8);
+  CHECK(p.time_sig_num == 7 && p.time_sig_den == 8);
+  const std::vector<uint8_t> f = twill::make_midi_file(p);
+  const uint8_t want[] = {0xFF, 0x58, 4, 7, 3, 12, 8};
+  CHECK(std::search(f.begin(), f.end(), std::begin(want), std::end(want)) != f.end());
 }
 
 // Finding your way, round 2: A on a track's name opens its sound; the DX7 sound is named on the
@@ -6389,8 +6481,10 @@ int main(int argc, char** argv) {
       {"fm_bank_files", test_fm_bank_files},
       {"fm_bank_plays", test_fm_bank_plays},
       {"fm_bank_track", test_fm_bank_track},
+      {"fm_bank_file_compat", test_fm_bank_file_compat},
       {"app_fm_bank", test_app_fm_bank},
       {"midi_file", test_midi_file},
+      {"midi_file_groove", test_midi_file_groove},
       {"ui_find_your_way", test_ui_find_your_way},
       {"sound_picker", test_sound_picker},
       {"ui_undo_delete_select_first", test_ui_undo_delete_select_first},

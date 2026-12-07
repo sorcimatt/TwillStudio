@@ -15,8 +15,9 @@ struct SongNote {
   uint8_t pitch = 60, velocity = 100;
 };
 
-// Every note a track plays in the arrangement, clips looped as they play, sorted by start. Notes
-// with a probability below 100% are all in (the file can't say "sometimes").
+// Every note a track plays in the arrangement, clips looped as they play, sorted by start: swung
+// as the track plays (its own swing or the song's) and moved by its Timing. Notes with a
+// probability below 100% are all in (the file can't say "sometimes").
 std::vector<SongNote> song_notes(const Project& p, int track);
 
 // The MIDI channel (0-15) a track's notes go on in the file: a MIDI Out track's own channel, 10
