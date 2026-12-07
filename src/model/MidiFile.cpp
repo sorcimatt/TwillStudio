@@ -73,9 +73,10 @@ std::vector<SongNote> song_notes(const Project& p, int track) {
         const Tick length = std::max<Tick>(1, std::min<Tick>(n.length, Tick(end - at)));
         const double from = swing_tick(double(at), swing, unit, bar) + shift;
         const double to = swing_tick(double(at + length), swing, unit, bar) + shift;
+        // Both ends rounded, so a note ends exactly where the next one on its pitch starts.
         SongNote s;
-        s.start = Tick(std::max(0.0, std::round(from)));
-        s.length = std::max<Tick>(1, Tick(std::lround(to - std::max(0.0, from))));
+        s.start = Tick(std::lround(std::max(0.0, from)));
+        s.length = std::max<Tick>(1, Tick(std::lround(std::max(0.0, to))) - s.start);
         s.pitch = n.pitch;
         s.velocity = n.velocity;
         out.push_back(s);

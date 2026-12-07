@@ -4043,6 +4043,18 @@ void test_midi_file_groove() {
   p.tracks[1].timing_ms = 100;  // late
   b = twill::song_notes(p, 1);
   CHECK(b.size() == 4 && b[0].start == early && b[3].start == 3 * s16 + early);
+  // Back to back on one pitch, swung and moved by an odd number of milliseconds: each note still
+  // ends exactly where the next starts, so a DAW doesn't cut it short.
+  p.swing = 58;
+  p.tempo = 90;
+  p.tracks[1].swing = twill::kSwingSong;
+  p.tracks[1].timing_ms = 10;
+  p.clips[1].notes.clear();
+  for (int i = 0; i < 8; ++i) p.clips[1].notes.push_back(note_at(Tick(i) * s16, 60, s16));
+  b = twill::song_notes(p, 1);
+  bool touching = b.size() == 8;
+  for (size_t i = 0; touching && i + 1 < b.size(); ++i) touching = b[i + 1].start - b[i].start == b[i].length;
+  CHECK_MSG(touching, "%zu notes", b.size());
   // 7/8: the time signature event says 7 eighths, a click every eighth (12 MIDI clocks).
   p.set_time_signature(7, 8);
   CHECK(p.time_sig_num == 7 && p.time_sig_den == 8);
