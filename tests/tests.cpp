@@ -3757,6 +3757,62 @@ void test_fm_bank_file_compat() {
   CHECK(twill::save_project(theirs) == official);
 }
 
+// DX7 banks on helper threads: tracks playing two different bank files, a built-in bank, and the
+// noise engines (each voice its own noise) render the same with none, one and three helpers, and
+// the bank files are really what plays there.
+void test_fm_bank_worker_threads() {
+  const uint8_t* bank2 = plaits::fm_patches_table[1];
+  const uint8_t* bank3 = plaits::fm_patches_table[2];
+  twill::Project p = make_project(6, 4 * Q, 8 * Q);
+  const int engines[6] = {2, 2, 4, 17, 18, 22};  // bank file, other bank file, built-in, noise, particles, snare
+  const char* banks[6] = {"banks/two.syx", "banks/three.syx", "", "", "", ""};
+  for (int t = 0; t < 6; ++t) {
+    p.tracks[size_t(t)].instrument = twill::InstrumentType::Macro;
+    p.tracks[size_t(t)].macro.engine = engines[t];
+    p.tracks[size_t(t)].macro.harmonics = 0.1f + 0.15f * float(t);
+    p.tracks[size_t(t)].fm_bank = banks[t];
+    p.tracks[size_t(t)].send_reverb = 0.2f;
+    p.clips[size_t(t)].notes = {note_at(0, uint8_t(48 + t), Q), note_at(Q, uint8_t(55 + t), Q / 2),
+                                note_at(2 * Q, uint8_t(60 + t), Q), note_at(3 * Q, uint8_t(64 + t), Q / 2)};
+  }
+  p.loop = true;
+  auto render = [&](const twill::Project& song, int threads, int block) {
+    twill::Engine e(32);
+    e.start_workers(threads);
+    e.submit(twill::build_snapshot(song, 8, 1, nullptr, nullptr
+#if TWILL_PLUGINS
+                                   , nullptr
+#endif
+                                   , [&](const std::string& path) -> const uint8_t* {
+                                     return path == "banks/two.syx" ? bank2 : path == "banks/three.syx" ? bank3 : nullptr;
+                                   }));
+    e.play();
+    std::vector<float> out(size_t(48000 * 3) * 2);
+    for (size_t pos = 0; pos < out.size() / 2; pos += size_t(block))
+      e.render(&out[pos * 2], int(std::min<size_t>(size_t(block), out.size() / 2 - pos)));
+    return out;
+  };
+  const std::vector<float> alone = render(p, 0, 256);
+  double energy = 0;
+  for (float x : alone) energy += double(x) * x;
+  CHECK_MSG(energy > 1, "energy %g", energy);
+  for (int threads : {1, 3})
+    for (int block : {256, 700}) {
+      const std::vector<float> got = render(p, threads, block);
+      size_t diff = 0;
+      for (size_t i = 0; i < got.size(); ++i) diff += got[i] != alone[i];
+      CHECK_MSG(diff == 0, "%d threads, %d-frame blocks: %zu samples differ", threads, block, diff);
+    }
+  // On helpers, a track with bank file 2 on engine 2 sounds as engine 3 (built-in bank 2) does.
+  twill::Project builtin = p;
+  builtin.tracks[0].macro.engine = 3;
+  builtin.tracks[0].fm_bank.clear();
+  CHECK(render(builtin, 3, 256) == alone);
+  twill::Project no_files = p;
+  for (auto& t : no_files.tracks) t.fm_bank.clear();
+  CHECK(render(no_files, 3, 256) != alone);
+}
+
 // A track's bank file: in the snapshot (macro tracks only), in renders, in the project file, and
 // in undo's comparison; Harmonics names the patch it picks.
 void test_fm_bank_track() {
@@ -6481,6 +6537,7 @@ int main(int argc, char** argv) {
       {"fm_bank_files", test_fm_bank_files},
       {"fm_bank_plays", test_fm_bank_plays},
       {"fm_bank_track", test_fm_bank_track},
+      {"fm_bank_worker_threads", test_fm_bank_worker_threads},
       {"fm_bank_file_compat", test_fm_bank_file_compat},
       {"app_fm_bank", test_app_fm_bank},
       {"midi_file", test_midi_file},
