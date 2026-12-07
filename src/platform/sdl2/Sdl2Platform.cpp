@@ -750,6 +750,9 @@ SDL_AudioDeviceID Sdl2Platform::open_capture_device(const std::string& device, c
   const std::string pcm = alsa_plughw_for(device);
   if (used) *used = pcm.empty() ? (device.empty() ? std::string("default") : device) : pcm;
   if (pcm.empty()) return SDL_OpenAudioDevice(device.empty() ? nullptr : device.c_str(), 1, &want, &have, allow);
+#ifdef _WIN32
+  return 0;  // no ALSA here: pcm is always empty
+#else
   const char* was = std::getenv("AUDIODEV");
   const std::string keep = was ? was : "";
   setenv("AUDIODEV", pcm.c_str(), 1);
@@ -757,6 +760,7 @@ SDL_AudioDeviceID Sdl2Platform::open_capture_device(const std::string& device, c
   if (was) setenv("AUDIODEV", keep.c_str(), 1);
   else unsetenv("AUDIODEV");
   return id;
+#endif
 }
 
 std::vector<std::string> Sdl2Platform::capture_devices() {
