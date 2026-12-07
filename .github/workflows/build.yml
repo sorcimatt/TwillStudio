@@ -284,7 +284,13 @@ jobs:
           cmake --build build/windows --target twill twill_tests
 
       - name: Tests
-        run: ./build/windows/twill_tests.exe | tail -40
+        run: |
+          set +e
+          ./build/windows/twill_tests.exe > tests.txt 2>&1
+          status=$?
+          grep -E "FAIL" tests.txt | head -100
+          tail -3 tests.txt
+          exit $status
 
       - name: Package
         run: |

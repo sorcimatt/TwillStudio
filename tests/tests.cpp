@@ -4260,6 +4260,26 @@ void test_sync_steps() {
     run(j2, 0, 100);
     CHECK(j2.status().outcome == O::Done && j2.status().was_running && h2.starts == 0 && h2.stops == 1);
   }
+  {  // just started, the Brick still scanning its own songs: nothing needed yet, but not complete
+    FakeSyncHost h;
+    h.connected = true;
+    h.folder = {"scanning", 0, 0};
+    twill::SyncJob j(h, folder);
+    run(j, 0, 60);
+    CHECK(j.status().phase == P::Fetching && h.stops == 0);
+    h.folder = {"idle", 0, 0};
+    run(j, 61, 80);
+    CHECK(j.status().outcome == O::Done && h.stops == 1);
+  }
+  {  // the app quits while its own thread runs the job: it ends there, Syncthing stopped
+    FakeSyncHost h;
+    {
+      twill::SyncJob j(h, folder);
+      j.start_thread();
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));  // its first step starts Syncthing
+    }
+    CHECK(h.starts == 1 && h.stops == 1 && !h.is_running);
+  }
 }
 
 // The app's side: a Get new songs row only where there's Syncthing; its panel; at the end, the songs
