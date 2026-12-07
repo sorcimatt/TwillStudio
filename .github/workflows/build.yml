@@ -288,12 +288,12 @@ jobs:
           set +e
           ./build/windows/twill_tests.exe > tests.txt 2>&1
           status=$?
-          grep -E "FAIL" tests.txt | head -100
+          grep -E "FAIL|note:" tests.txt | head -100
           tail -3 tests.txt
           # each failed test once more on its own: does it fail alone, or only after the others?
           for t in $(grep '^FAIL ' tests.txt | cut -d' ' -f2); do
             echo "--- $t alone:"
-            ./build/windows/twill_tests.exe "$t" 2>&1 | tail -4
+            ./build/windows/twill_tests.exe "$t" 2>&1 | tail -6
           done
           exit $status
 

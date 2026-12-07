@@ -7022,7 +7022,13 @@ int main(int argc, char** argv) {
   for (const TestCase& t : tests) {
     if (filter && !std::strstr(t.name, filter)) continue;
     int before = g_failures;
+#if defined(__x86_64__) || defined(__i386__)
+    const unsigned csr = __builtin_ia32_stmxcsr();  // the floating-point mode: rounding, denormals
+#endif
     t.fn();
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_ia32_stmxcsr() != csr) std::printf("    note: MXCSR %04x -> %04x\n", csr, __builtin_ia32_stmxcsr());
+#endif
     std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
     ++run;
   }
