@@ -3,6 +3,9 @@
 #include "platform/sdl2/AlsaCapture.h"
 #include "platform/sdl2/PowerSupply.h"
 #include "platform/sdl2/SystemMidi.h"
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include "platform/sdl2/SyncHostPosix.h"
+#endif
 
 #include <cmath>
 #include <cstdarg>
@@ -285,6 +288,19 @@ bool Sdl2Platform::init() {
 }
 
 std::unique_ptr<MidiPort> Sdl2Platform::make_midi() { return make_system_midi(); }
+
+std::unique_ptr<SyncHost> Sdl2Platform::make_sync_host() {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  if (handheld_ || env_flag("TWILL_SYNC")) return std::make_unique<SyncHostPosix>();  // TWILL_SYNC: tests on a PC
+#endif
+  return nullptr;
+}
+
+std::string Sdl2Platform::sync_folder() const {
+  std::string d = data_dir_;
+  while (d.size() > 1 && d.back() == '/') d.pop_back();
+  return d;
+}
 
 void Sdl2Platform::open_input() {
   for (int i = 0; i < SDL_NumJoysticks(); ++i) {

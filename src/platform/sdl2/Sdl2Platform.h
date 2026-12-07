@@ -69,6 +69,9 @@ class Sdl2Platform : public Platform {
   bool prefers_long_audio_buffer() const override;
   bool can_quit() const override;
   bool keyboard_labels() const override { return !handheld_ && keyboard_last_; }
+  // Get new songs: on a Linux handheld (NextUI's Syncthing pak); a PC syncs by itself.
+  std::unique_ptr<SyncHost> make_sync_host() override;
+  std::string sync_folder() const override;
   bool select_start_quits() const override;
   // Where the system sleeps without stopping programs (TWILL_SLEEP_FILE, muOS): the sound and the
   // app stop until it wakes, or asks the app to quit. Called between frames.

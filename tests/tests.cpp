@@ -4093,6 +4093,277 @@ void test_midi_file_groove() {
   CHECK(std::search(f.begin(), f.end(), std::begin(want), std::end(want)) != f.end());
 }
 
+// ---- Get new songs (sync/Sync.h, from WoodshedBrick): Syncthing's settings and answers, the steps
+// with a pretend Brick, and the app's side.
+
+const char* const kTwillSyncConfig = R"(<configuration version="52">
+    <folder id="twill-studio" label="Twill &amp; Studio" path="/mnt/SDCARD/TwillStudio" type="sendreceive">
+        <filesystemType>basic</filesystemType>
+        <device id="BRICK" introducedBy=""></device>
+        <device id="PCID" introducedBy=""></device>
+        <minDiskFree unit="%">1</minDiskFree>
+    </folder>
+    <folder id="woodshedbrick-songs" label="WoodshedBrick songs" path="/mnt/SDCARD/WoodshedBrick/Songs/" type="receiveonly">
+        <device id="BRICK" introducedBy=""></device>
+    </folder>
+    <device id="PCID" name="PC" compression="metadata"><address>dynamic</address></device>
+    <gui enabled="true" tls="false" debugging="false">
+        <address>0.0.0.0:8384</address>
+        <user>minui</user>
+        <apikey>KEY123</apikey>
+    </gui>
+</configuration>)";
+
+struct FakeSyncHost : twill::SyncHost {
+  bool wifi = true, pak = true, has_config = true, is_running = false, start_ok = true, comes_up = true;
+  bool stop_kills = true, connected = false;
+  std::string xml = kTwillSyncConfig;
+  twill::FolderStatus folder{"idle", 0, 0};
+  twill::RemoteNeed pc;  // what the PC still needs of the Brick's
+  bool other_connected = false;  // a device that doesn't share the folder (another PC)
+  int starts = 0, stops = 0;
+  std::function<void(double)> on_step;  // nothing here; tests use it through the job's steps
+  bool wifi_up() override { return wifi; }
+  bool pak_present() override { return pak; }
+  bool read_config(std::string& x) override {
+    if (has_config) x = xml;
+    return has_config;
+  }
+  bool running() override { return is_running; }
+  bool start() override {
+    ++starts;
+    if (start_ok && comes_up) is_running = true;
+    return start_ok;
+  }
+  bool stop() override {
+    ++stops;
+    if (stop_kills) is_running = false;
+    return true;
+  }
+  bool http_get(int port, const std::string& path, const std::string& key, std::string& body) override {
+    if (!is_running || port != 8384 || key != "KEY123") return false;
+    if (path == "/rest/system/connections") {
+      body = std::string(R"({"connections": {"PCID": {"connected": )") + (connected ? "true" : "false") +
+             R"(}, "OTHER": {"connected": )" + (other_connected ? "true" : "false") + "}}}";
+      return true;
+    }
+    if (path == "/rest/db/status?folder=twill-studio") {
+      body = "{\"state\": \"" + folder.state + "\", \"needTotalItems\": " + std::to_string(folder.need_files) +
+             ", \"needBytes\": " + std::to_string(folder.need_bytes) + "}";
+      return true;
+    }
+    if (path == "/rest/db/completion?folder=twill-studio&device=PCID") {
+      body = "{\"completion\": " + std::string(pc.need_items ? "97.5" : "100") + ", \"needItems\": " +
+             std::to_string(pc.need_items) + ", \"needDeletes\": 0, \"needBytes\": " + std::to_string(pc.need_bytes) +
+             ", \"remoteState\": \"valid\"}";
+      return true;
+    }
+    return false;  // OTHER isn't asked: it doesn't share the folder
+  }
+  std::string resolve(const std::string& p) override { return p; }
+};
+
+void test_sync_steps() {
+  using O = twill::SyncJob::Outcome;
+  using P = twill::SyncJob::Phase;
+  twill::SyncthingConfig cfg;
+  CHECK(twill::parse_syncthing_config(kTwillSyncConfig, cfg));
+  CHECK(cfg.port == 8384 && !cfg.tls && cfg.api_key == "KEY123" && cfg.folders.size() == 2);
+  if (cfg.folders.size() == 2) {
+    CHECK(cfg.folders[0].label == "Twill & Studio" && cfg.folders[0].devices.size() == 2);
+    CHECK(cfg.folders[0].devices.size() == 2 && cfg.folders[0].devices[1] == "PCID" && cfg.folders[1].devices.size() == 1);
+  }
+  CHECK(twill::find_songs_folder(cfg, "/mnt/SDCARD/TwillStudio", "/TwillStudio") == 0);
+  CHECK(twill::find_songs_folder(cfg, "/media/card/TwillStudio", "/TwillStudio") == 0);  // by its end
+  CHECK(twill::find_songs_folder(cfg, "/media/card/Twill", "/TwillStudio") == -1);
+  bool conn = false;
+  std::vector<std::string> ids;
+  CHECK(twill::parse_connected(R"({"connections": {"A": {"connected": false}, "B": {"connected": true}}})", conn, &ids));
+  CHECK(conn && ids.size() == 1 && ids[0] == "B");
+  twill::RemoteNeed need;
+  CHECK(twill::parse_completion(R"({"completion": 95, "needItems": 2, "needDeletes": 1, "needBytes": 4096})", need));
+  CHECK(need.need_items == 3 && need.need_bytes == 4096);
+  CHECK(!twill::parse_completion(R"({"error": "no such device"})", need));
+
+  const std::string folder = "/mnt/SDCARD/TwillStudio";
+  auto run = [](twill::SyncJob& j, double from, double to) {
+    for (double t = from; t <= to && j.status().phase != P::Finished; t += 1) j.step(t);
+  };
+  {  // the usual way: the PC connects, songs come, it's complete for a while: done, Syncthing stopped
+    FakeSyncHost h;
+    twill::SyncJob j(h, folder);
+    j.step(0);
+    CHECK(j.status().phase == P::Starting && h.starts == 1);
+    run(j, 1, 4);
+    CHECK(j.status().phase == P::WaitingForPC);
+    h.connected = true;
+    h.folder = {"syncing", 3, 50000};
+    run(j, 5, 40);
+    CHECK(j.status().phase == P::Fetching && j.status().folder.need_files == 3);
+    h.folder = {"idle", 0, 0};
+    run(j, 41, 60);
+    CHECK(j.status().outcome == O::Done && h.stops == 1 && !h.is_running);
+  }
+  {  // both ways: the Brick has everything, but the PC is still taking a song saved on the Brick
+    FakeSyncHost h;
+    h.connected = true;
+    h.other_connected = true;  // another device, not sharing the folder: not waited for
+    h.pc = {2, 8000};
+    twill::SyncJob j(h, folder);
+    run(j, 0, 60);
+    CHECK(j.status().phase == P::Fetching && j.status().pc.need_items == 2 && h.stops == 0);
+    h.pc = {0, 0};
+    run(j, 61, 80);
+    CHECK(j.status().outcome == O::Done && h.stops == 1);
+  }
+  {  // complete at once: not before 20 s from the start (a song saved on the PC just before)
+    FakeSyncHost h;
+    h.connected = true;
+    twill::SyncJob j(h, folder);
+    run(j, 0, 24);
+    CHECK(j.status().phase == P::Fetching && h.stops == 0);
+    run(j, 25, 35);
+    CHECK(j.status().outcome == O::Done);
+  }
+  {  // Wi-Fi off: only a message, nothing started; no pak; no settings; no folder for Twill
+    FakeSyncHost h, h1, h2, h3;
+    h.wifi = false;
+    h1.pak = false;
+    h2.has_config = false;
+    h3.xml = R"(<configuration><folder id="x" path="/mnt/SDCARD/Roms"></folder></configuration>)";
+    twill::SyncJob j(h, folder), j1(h1, folder), j2(h2, folder), j3(h3, folder);
+    for (twill::SyncJob* x : {&j, &j1, &j2, &j3}) x->step(0);
+    CHECK(j.status().outcome == O::NoWifi && j1.status().outcome == O::NoPak);
+    CHECK(j2.status().outcome == O::NotSetUp && j3.status().outcome == O::NotSetUp);
+    CHECK(h.starts + h1.starts + h2.starts + h3.starts == 0);
+    CHECK(std::string(twill::sync_outcome_text(O::NotSetUp)).find("TwillStudio") != std::string::npos);
+  }
+  {  // no PC within 2 minutes: gives up, stops Syncthing
+    FakeSyncHost h;
+    twill::SyncJob j(h, folder);
+    run(j, 0, 119);
+    CHECK(j.status().phase == P::WaitingForPC);
+    run(j, 120, 130);
+    CHECK(j.status().outcome == O::NoPC && h.stops == 1);
+  }
+  {  // stopped while waiting; already on: not started again, stopped at the end all the same
+    FakeSyncHost h;
+    twill::SyncJob j(h, folder);
+    run(j, 0, 5);
+    j.cancel();
+    run(j, 6, 8);
+    CHECK(j.status().outcome == O::Cancelled && h.stops == 1);
+    FakeSyncHost h2;
+    h2.is_running = true;
+    h2.connected = true;
+    twill::SyncJob j2(h2, folder);
+    run(j2, 0, 100);
+    CHECK(j2.status().outcome == O::Done && j2.status().was_running && h2.starts == 0 && h2.stops == 1);
+  }
+}
+
+// The app's side: a Get new songs row only where there's Syncthing; its panel; at the end, the songs
+// that came counted (new, changed, Syncthing's conflict copies) and the open song loaded again when
+// it changed on the PC and nothing here was unsaved; left alone, with a word, when something was.
+void test_ui_get_new_songs() {
+  {
+    twill::NullPlatform pl;
+    twill::App app{pl};
+    app.start();
+    CHECK(!app.can_sync());
+    std::vector<twill::InspectorField> fields;
+    app.add_song_fields(fields);
+    for (const auto& f : fields) CHECK(f.label != "Get new songs");
+    app.stop();
+  }
+  twill::NullPlatform pl;
+  FakeSyncHost* fake = nullptr;
+  pl.sync_host = [&] {
+    auto h = std::make_unique<FakeSyncHost>();
+    fake = h.get();
+    return h;
+  };
+  twill::Project open = ui_test_song::make();
+  open.name = "Open";
+  pl.write_file("projects/Open.twill", twill::save_project(open));
+  pl.write_file("projects/Old.twill", twill::save_project(open));
+  twill::App app{pl};
+  twill::Canvas canvas;
+  canvas.resize(1024, 768);
+  app.start();
+  auto frame = [&] {
+    pl.advance_ms(16);
+    twill::InputState in;
+    pl.poll_input(in);
+    app.frame(in, canvas);
+    canvas.take_dirty();
+  };
+  CHECK(app.can_sync() && fake != nullptr);
+  if (!fake) return;
+  CHECK(app.load_project_file("Open"));
+  frame();
+  std::vector<twill::InspectorField> fields;
+  app.add_song_fields(fields);
+  bool row = false;
+  for (const auto& f : fields) row |= f.label == "Get new songs";
+  CHECK(row);
+
+  // A run where, on the PC, a song was added, the open one changed, and Old changed on both sides.
+  app.start_sync();
+  CHECK(app.inspector_open() && app.inspector_title() == "Get new songs" && app.sync_job() != nullptr);
+  twill::SyncJob* job = app.sync_job();
+  for (double t = 0; t < 5; t += 1) job->step(t);
+  CHECK(app.sync_step_text().find("Waiting for the PC") == 0);
+  fake->connected = true;
+  twill::Project changed = open;
+  changed.tempo = 133;
+  pl.write_file("projects/Open.twill", twill::save_project(changed));
+  pl.write_file("projects/New song.twill", twill::save_project(changed));
+  pl.write_file("projects/Old.sync-conflict-20261207-101010-PKK5TRZ.twill", twill::save_project(changed));
+  fake->folder = {"syncing", 2, 9000};
+  job->step(5);
+  CHECK(app.sync_step_text() == "Getting 2 files (0.0 MB)");
+  fake->folder = {"idle", 0, 0};
+  for (double t = 6; t < 60 && !job->finished(); t += 1) job->step(t);
+  CHECK(job->finished() && fake->stops == 1);
+  frame();
+  CHECK_MSG(app.sync_result() == "Done: 1 new song, 1 changed, 1 conflict copy; \"Open\" loaded again", "%s",
+            app.sync_result().c_str());
+  CHECK(app.project().tempo == 133);
+  app.close_inspector();
+
+  // Unsaved changes here: the open song isn't replaced.
+  twill::Track t0 = app.project().tracks[0];
+  t0.name = "Mine";
+  app.history().change_track(0, t0);
+  changed.tempo = 99;
+  app.start_sync();
+  job = app.sync_job();
+  fake->connected = true;
+  pl.write_file("projects/Open.twill", twill::save_project(changed));
+  for (double t = 0; t < 60 && !job->finished(); t += 1) job->step(t);
+  frame();
+  CHECK_MSG(app.sync_result() == "Done: 0 new songs, 1 changed; \"Open\" changed on the PC: Load it to see it", "%s",
+            app.sync_result().c_str());
+  CHECK(app.project().tempo == 133 && app.project().tracks[0].name == "Mine");
+  app.close_inspector();
+
+  // B (closing the panel) stops it; Wi-Fi off says so.
+  app.start_sync();
+  job = app.sync_job();
+  for (double t = 0; t < 3; t += 1) job->step(t);
+  app.close_inspector();
+  for (double t = 3; t < 20 && !job->finished(); t += 1) job->step(t);
+  frame();
+  CHECK(app.sync_result() == twill::sync_outcome_text(twill::SyncJob::Outcome::Cancelled));
+  fake->wifi = false;
+  app.start_sync();
+  app.sync_job()->step(0);
+  frame();
+  CHECK(app.sync_result().find("Wi-Fi is off") == 0);
+  app.stop();
+}
+
 // Finding your way, round 2: A on a track's name opens its sound; the DX7 sound is named on the
 // track; the Engine row knows how far the DX7 engines are; the quick start page lists the basics.
 void test_ui_find_your_way() {
@@ -6589,6 +6860,8 @@ int main(int argc, char** argv) {
       {"midi_file", test_midi_file},
       {"midi_file_groove", test_midi_file_groove},
       {"ui_find_your_way", test_ui_find_your_way},
+      {"sync_steps", test_sync_steps},
+      {"ui_get_new_songs", test_ui_get_new_songs},
       {"sound_picker", test_sound_picker},
       {"ui_undo_delete_select_first", test_ui_undo_delete_select_first},
       {"ui_arrangement_steps_over_clips", test_ui_arrangement_steps_over_clips},

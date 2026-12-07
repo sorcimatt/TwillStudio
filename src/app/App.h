@@ -230,6 +230,14 @@ class App {
   // Adds the project file actions (save, load, new, render) to a settings panel's fields.
   // The settings menu's song, export and MIDI rows.
   void add_song_fields(std::vector<InspectorField>& fields);
+  // Get new songs, on a handheld with Syncthing (sync/Sync.h): Syncthing started, the data folder
+  // brought up to date both ways with the PC's, Syncthing stopped. Then the songs that came are
+  // counted, and the open song, if it changed on the PC and had nothing unsaved here, loaded again.
+  bool can_sync() const { return sync_host_ != nullptr; }
+  void start_sync();
+  SyncJob* sync_job() { return sync_job_.get(); }  // tests step it (NullPlatform: no thread)
+  std::string sync_step_text() const;               // the panel's "Now" row
+  const std::string& sync_result() const { return sync_result_; }  // "" until a job ends
   void add_render_fields(std::vector<InspectorField>& fields);
   void add_midi_fields(std::vector<InspectorField>& fields);
   // The Output boost setting, in the menu's settings and the mixer's effects panel.
@@ -411,6 +419,18 @@ class App {
   EditHistory history_{project_};
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<MidiSender> midi_sender_;  // after engine_: it reads the engine
+  // Get new songs: the job (which uses the host) goes first.
+  std::unique_ptr<SyncHost> sync_host_;
+  std::unique_ptr<SyncJob> sync_job_;
+  std::map<std::string, uint64_t> sync_before_;  // projects/*.twill: a fingerprint of each, at the start
+  std::string sync_song_;                        // the open song's file name (no .twill), at the start
+  bool sync_song_clean_ = false;                 // it matched its file then
+  bool sync_panel_ = false;                      // the panel showing is the job's (B stops the job)
+  bool sync_reported_ = true;                    // the job's end has been dealt with
+  std::string sync_result_;
+  void open_sync_panel();
+  void poll_sync();  // each frame: the job's end
+  std::map<std::string, uint64_t> project_fingerprints();
   std::unique_ptr<ArrangementView> arrangement_;
   std::unique_ptr<PianoRollView> roll_;
   std::unique_ptr<InstrumentView> instrument_;

@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -37,6 +38,11 @@ class NullPlatform : public Platform {
   // Time stands still unless advanced, so key repeat in tests is deterministic.
   void advance_ms(uint64_t ms) { now_us_ += ms * 1000; }
   std::map<std::string, std::vector<uint8_t>> files;
+  // Get new songs: the pretend Syncthing a test gives (null: no such row), stepped by the test.
+  std::function<std::unique_ptr<SyncHost>()> sync_host;
+  std::unique_ptr<SyncHost> make_sync_host() override { return sync_host ? sync_host() : nullptr; }
+  std::string sync_folder() const override { return "/mnt/SDCARD/TwillStudio"; }
+  bool sync_threaded() const override { return false; }
 
   const char* name() const override { return "null"; }
   bool audio_open(int, int block, AudioCallback cb, void* user) override {

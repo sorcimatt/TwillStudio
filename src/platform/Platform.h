@@ -3,11 +3,13 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "gfx/Geometry.h"
 #include "platform/Midi.h"
+#include "sync/Sync.h"
 #if TWILL_PLUGINS
 #include "platform/Plugins.h"
 #endif
@@ -205,6 +207,14 @@ class Platform {
   using HelperPriority = void (*)(bool real_time);
   virtual HelperPriority audio_helper_priority() const { return nullptr; }
   const std::atomic<bool>* audio_real_time() const { return &audio_real_time_; }
+
+  // "Get new songs" (sync/Sync.h): Syncthing's part on this device, where it has one (a handheld
+  // with NextUI's Syncthing pak); null elsewhere, and the menu has no such row. sync_folder() is the
+  // data folder as Syncthing knows it (absolute, no trailing '/'). sync_threaded() is false only in
+  // tests, which step the job themselves.
+  virtual std::unique_ptr<SyncHost> make_sync_host() { return nullptr; }
+  virtual std::string sync_folder() const { return ""; }
+  virtual bool sync_threaded() const { return true; }
 
   virtual uint64_t micros() const = 0;
   virtual void log(const char* fmt, ...) = 0;

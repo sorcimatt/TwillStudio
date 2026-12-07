@@ -65,6 +65,7 @@ bool App::start() {
     p_.log("voices render on %d threads", engine_->workers() + 1);
   }
   engine_->set_output_boost_db(float(boost_db_));
+  sync_host_ = p_.make_sync_host();
   arrangement_ = std::make_unique<ArrangementView>(*this);
   roll_ = std::make_unique<PianoRollView>(*this);
   instrument_ = std::make_unique<InstrumentView>(*this);
@@ -791,6 +792,132 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
   fields.push_back({"Save", [] { return std::string("press A"); }, nullptr, [this] {
                       if (save_project_file()) message("Saved \"" + project_.name + "\"");
                     }});
+  if (can_sync())
+    fields.push_back({"Get new songs", [] { return std::string("with the PC"); }, nullptr, [this] { start_sync(); }});
+}
+
+// --- Get new songs ---------------------------------------------------------------------------
+
+std::map<std::string, uint64_t> App::project_fingerprints() {
+  std::map<std::string, uint64_t> out;
+  std::vector<Platform::DirEntry> entries;
+  p_.list_dir(kProjectsFolder, entries);
+  std::vector<uint8_t> bytes;
+  for (const auto& e : entries) {
+    if (e.is_dir || e.name.size() < 7 || e.name.compare(e.name.size() - 6, 6, ".twill") != 0) continue;
+    uint64_t h = 1469598103934665603ull;  // FNV-1a
+    if (p_.read_file((std::string(kProjectsFolder) + "/" + e.name).c_str(), bytes))
+      for (uint8_t b : bytes) h = (h ^ b) * 1099511628211ull;
+    out[e.name.substr(0, e.name.size() - 6)] = h;
+  }
+  return out;
+}
+
+void App::start_sync() {
+  if (!sync_host_) return;
+  if (sync_job_ && !sync_job_->finished()) {  // still going (its panel was closed while it stopped)
+    open_sync_panel();
+    return;
+  }
+  sync_job_.reset();
+  if (engine_->playing()) start_or_stop();  // Syncthing's hashing and the music share the cores
+  sync_song_ = file_safe(project_.name);
+  sync_song_clean_ = !has_unsaved_changes();
+  sync_before_ = project_fingerprints();
+  sync_result_.clear();
+  sync_reported_ = false;
+  sync_job_ = std::make_unique<SyncJob>(*sync_host_, sync_host_->resolve(p_.sync_folder()));
+  if (p_.sync_threaded()) sync_job_->start_thread();
+  p_.log("get new songs: started (%s)", p_.sync_folder().c_str());
+  open_sync_panel();
+}
+
+void App::open_sync_panel() {
+  std::vector<InspectorField> fields;
+  fields.push_back({"Now", [this] { return sync_result_.empty() ? sync_step_text() : std::string("finished"); }, nullptr});
+  fields.push_back({"Result", [this] { return sync_result_.empty() ? std::string("...") : sync_result_; }, nullptr});
+  if (!sync_song_clean_)
+    fields.push_back({"This song", [] { return std::string("not saved: stays here (Menu > Save)"); }, nullptr});
+  open_inspector("Get new songs", std::move(fields), "B: stop");
+  inspector_live_ = true;
+  sync_panel_ = true;
+}
+
+std::string App::sync_step_text() const {
+  if (!sync_job_) return "";
+  const SyncJob::Status s = sync_job_->status();
+  char buf[96];
+  switch (s.phase) {
+    case SyncJob::Phase::Checking: return "Checking Wi-Fi and Syncthing";
+    case SyncJob::Phase::Starting:
+      std::snprintf(buf, sizeof buf, "Starting Syncthing (%d s)", int(s.waited_s));
+      return buf;
+    case SyncJob::Phase::WaitingForPC:
+      std::snprintf(buf, sizeof buf, "Waiting for the PC (%d s of %d)", int(s.waited_s), int(SyncJob::kPCWait));
+      return buf;
+    case SyncJob::Phase::Fetching:
+      if (!s.connected) return "The PC went away: waiting";
+      if (s.folder.need_files > 0 || s.folder.need_bytes > 0) {
+        std::snprintf(buf, sizeof buf, "Getting %lld file%s (%.1f MB)", s.folder.need_files, s.folder.need_files == 1 ? "" : "s",
+                      double(s.folder.need_bytes) / 1e6);
+        return buf;
+      }
+      if (s.pc.need_items > 0 || s.pc.need_bytes > 0) {
+        std::snprintf(buf, sizeof buf, "Sending %lld file%s to the PC", s.pc.need_items, s.pc.need_items == 1 ? "" : "s");
+        return buf;
+      }
+      if (s.pc_wait_left_s > 0) {
+        std::snprintf(buf, sizeof buf, "Connected: checking for changes (%d s)", s.pc_wait_left_s);
+        return buf;
+      }
+      return "Connected: up to date";
+    case SyncJob::Phase::Stopping: return "Stopping Syncthing";
+    case SyncJob::Phase::Finished: return "finished";
+  }
+  return "";
+}
+
+void App::poll_sync() {
+  if (!sync_job_ || sync_reported_ || !sync_job_->finished()) return;
+  sync_reported_ = true;
+  const SyncJob::Status s = sync_job_->status();
+  p_.log("get new songs: %s%s%s (connected after %.0f s)", s.outcome == SyncJob::Outcome::Done ? "done" : sync_outcome_text(s.outcome),
+         s.detail.empty() ? "" : ": ", s.detail.c_str(), s.connect_s);
+  if (s.outcome != SyncJob::Outcome::Done) {
+    sync_result_ = sync_outcome_text(s.outcome);
+  } else {
+    // What came: songs new or changed in projects/, and Syncthing's copies of a song changed on both
+    // sides ("Name.sync-conflict-<date>-<time>-<device>"), which Load lists beside it.
+    const std::map<std::string, uint64_t> after = project_fingerprints();
+    int added = 0, changed = 0, conflicts = 0;
+    for (const auto& [name, hash] : after) {
+      const auto was = sync_before_.find(name);
+      if (was == sync_before_.end()) {
+        if (name.find(".sync-conflict-") != std::string::npos) ++conflicts;
+        else ++added;
+      } else if (was->second != hash) {
+        ++changed;
+      }
+    }
+    if (!added && !changed && !conflicts) {
+      sync_result_ = "Up to date: nothing new from the PC";
+    } else {
+      sync_result_ = "Done: " + std::to_string(added) + (added == 1 ? " new song, " : " new songs, ") + std::to_string(changed) + " changed";
+      if (conflicts) sync_result_ += ", " + std::to_string(conflicts) + (conflicts == 1 ? " conflict copy" : " conflict copies");
+    }
+    // The open song, changed on the PC: loaded again if nothing here was unsaved; else left as it is.
+    const auto now = after.find(sync_song_);
+    const auto was = sync_before_.find(sync_song_);
+    if (now != after.end() && was != sync_before_.end() && now->second != was->second) {
+      if (sync_song_clean_ && load_project_file(sync_song_)) {
+        sync_result_ += "; \"" + sync_song_ + "\" loaded again";
+      } else if (!sync_song_clean_) {
+        sync_result_ += "; \"" + sync_song_ + "\" changed on the PC: Load it to see it";
+      }
+    }
+  }
+  message(sync_result_, 6);
+  invalidate_all();
 }
 
 // Getting the music out: the song, or each track, as WAV files.
@@ -1551,6 +1678,7 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  sync_panel_ = false;
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
@@ -1570,6 +1698,9 @@ void App::select_inspector_row(int row) {
 
 void App::close_inspector() {
   menu_panel_ = false;
+  // B on Get new songs' panel stops the job (Syncthing too, if it had started).
+  if (sync_panel_ && sync_job_ && !sync_job_->finished()) sync_job_->cancel();
+  sync_panel_ = false;
   if (inspector_fields_.empty()) return;
   inspector_fields_.clear();
   input_.consume_held();
@@ -1760,6 +1891,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
 
   pump_loads();
+  poll_sync();
   // While a preset loads: its progress in the hint bar, a few times a second.
   if (!loader_->idle() && now - load_redraw_us_ >= 150000) {
     load_redraw_us_ = now;

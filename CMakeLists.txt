@@ -41,6 +41,11 @@ if(TWILL_SNDSTATION)
   message(STATUS "sndstation SDK: ${SNDSTATION_DIR}")
 endif()
 
+# Windows (MinGW-w64): M_PI and friends, which a strict C++17 build hides there.
+if(WIN32)
+  add_compile_definitions(_USE_MATH_DEFINES)
+endif()
+
 # Vendored macro-oscillator DSP (third_party/eurorack/README.md). TEST selects portable C over the
 # module's 32-bit ARM assembly and disables its flash-based user data.
 file(GLOB_RECURSE EURORACK_SOURCES CONFIGURE_DEPENDS
@@ -77,6 +82,8 @@ add_library(twill_core STATIC
   src/model/Multisample.cpp
   src/model/SfzPreset.cpp
   src/platform/Midi.cpp
+  src/sync/Json.cpp
+  src/sync/Sync.cpp
   src/app/App.cpp
   src/app/PresetLoader.cpp
   src/app/MidiSender.cpp
@@ -185,7 +192,8 @@ elseif(APPLE)
   target_sources(twill PRIVATE src/platform/sdl2/SystemMidiMac.cpp src/platform/sdl2/OutputCompressorNone.cpp)
   target_link_libraries(twill PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
 else()
-  target_sources(twill PRIVATE src/platform/sdl2/SystemMidiLinux.cpp src/platform/sdl2/OutputCompressorLinux.cpp)
+  target_sources(twill PRIVATE src/platform/sdl2/SystemMidiLinux.cpp src/platform/sdl2/OutputCompressorLinux.cpp
+                               src/platform/sdl2/SyncHostPosix.cpp)
   target_link_libraries(twill PRIVATE ${CMAKE_DL_LIBS})  # AlsaCapture loads alsa-lib when it's needed
 endif()
 target_link_libraries(twill PRIVATE twill_core ${TWILL_SDL2_TARGET})
