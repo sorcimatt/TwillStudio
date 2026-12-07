@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "model/Sf2.h"
+
 namespace twill {
 
 namespace {
@@ -188,7 +190,9 @@ std::vector<uint8_t> save_project(const Project& p) {
     for (const Modulator& m : t.mods) w.u8(m.retrigger);  // version 7
     for (const KitSlot& k : t.sampler.kit) w.f32(k.decay);  // version 8
     w.u8(uint8_t(t.macro.arp_rate));                        // version 9
-    w.str(t.sampler.preset);                                 // version 10
+    // Version 10. A SoundFont preset is in an SFNT chunk instead (below), so an app that doesn't
+    // know SoundFonts reads an empty multisampler rather than a preset file it can't open.
+    w.str(is_sf2_ref(t.sampler.preset) ? std::string() : t.sampler.preset);
     w.f32(t.tone.hp_cutoff);                                 // version 11
     for (const KitSlot& k : t.sampler.kit)                   // version 12
       for (float v : {k.send_chorus, k.send_delay, k.send_reverb}) w.f32(v);
@@ -204,6 +208,17 @@ std::vector<uint8_t> save_project(const Project& p) {
     w.u16(1);
     w.u8(uint8_t(i));
     w.str(p.tracks[i].fm_bank);
+    w.end_chunk(c);
+  }
+  // A track's SoundFont preset ("soundfonts/GM.sf2#0:1", model/Sf2.h): a chunk of its own (SFNT),
+  // which builds that don't know it skip (the track is then a multisampler with no preset, silent).
+  // Version 1: the track's index, then the preset.
+  for (size_t i = 0; i < p.tracks.size(); ++i) {
+    if (!is_sf2_ref(p.tracks[i].sampler.preset)) continue;
+    c = w.begin_chunk("SFNT");
+    w.u16(1);
+    w.u8(uint8_t(i));
+    w.str(p.tracks[i].sampler.preset);
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -309,6 +324,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
 #endif
   std::vector<std::pair<size_t, std::string>> fm_banks;  // FMBK chunks, likewise
+  std::vector<std::pair<size_t, std::string>> soundfonts;  // SFNT chunks, likewise
   while (r.ok() && !r.at_end()) {
     if (!r.tag(tag)) break;
     uint32_t len = r.u32();
@@ -504,6 +520,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       const size_t track = r.u8();
       std::string path = r.str();
       if (r.ok()) fm_banks.emplace_back(track, std::move(path));
+    } else if (std::memcmp(tag, "SFNT", 4) == 0) {
+      r.u16();  // version 1
+      const size_t track = r.u8();
+      std::string ref = r.str();
+      if (r.ok() && is_sf2_ref(ref)) soundfonts.emplace_back(track, std::move(ref));
     }
     // Unknown chunks, and anything newer at the end of a known one, are skipped.
     if (!r.ok()) {
@@ -531,6 +552,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
 #endif
   for (auto& [track, path] : fm_banks)
     if (track < p.tracks.size()) p.tracks[track].fm_bank = std::move(path);
+  for (auto& [track, ref] : soundfonts)
+    if (track < p.tracks.size()) p.tracks[track].sampler.preset = std::move(ref);
   out = std::move(p);
   return true;
 }

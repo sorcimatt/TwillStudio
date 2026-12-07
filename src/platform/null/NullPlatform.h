@@ -134,11 +134,22 @@ class NullPlatform : public Platform {
   }
   // Locked: a preset loads on a thread of its own.
   mutable std::mutex files_lock;
+  int reads = 0;  // read_file calls that found the file
   bool read_file(const char* name, std::vector<uint8_t>& out) override {
     std::lock_guard<std::mutex> hold(files_lock);
     auto it = files.find(rel(name));
     if (it == files.end()) return false;
+    ++reads;
     out = it->second;
+    return true;
+  }
+  int range_reads = 0;  // read_file_range calls, so a test can see a SoundFont isn't read whole
+  bool read_file_range(const char* name, uint64_t offset, size_t size, std::vector<uint8_t>& out) override {
+    std::lock_guard<std::mutex> hold(files_lock);
+    auto it = files.find(rel(name));
+    if (it == files.end() || offset > it->second.size() || size > it->second.size() - offset) return false;
+    ++range_reads;
+    out.assign(it->second.begin() + std::ptrdiff_t(offset), it->second.begin() + std::ptrdiff_t(offset + size));
     return true;
   }
   bool remove_file(const char* name) override {

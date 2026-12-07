@@ -187,6 +187,7 @@ class InstrumentView {
   int pick_group_ = 0, pick_item_ = -1, pick_top_ = 0;  // pick_item_ < 0: the list of groups
   int picker_edits_ = 0;          // 1 while a sound being tried is on the track (one undo step)
   uint64_t picker_revision_ = 0;  // the history's revision after that, to undo only our own step
+  std::string picker_waiting_;    // a SoundFont preset tried while its samples load: heard once they have
   void open_picker();
   void picker_input();
   void draw_picker(Canvas& c, const Rect& r);

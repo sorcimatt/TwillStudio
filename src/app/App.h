@@ -26,6 +26,7 @@
 #include "gfx/Canvas.h"
 #include "model/Edit.h"
 #include "model/Multisample.h"
+#include "model/Sf2.h"
 #include "platform/Platform.h"
 
 namespace twill {
@@ -308,6 +309,23 @@ class App {
   // A preset picked for a track: once it has loaded, the track takes it and its amp envelope (one
   // undo step), and a notice says what in it isn't played. A later pick replaces a waiting one.
   void pick_multisample(int track, const std::string& path);
+  // SoundFonts (model/Sf2.h): a file's index, read once and kept (null, with why, if it can't be
+  // read; forget_sf2_errors() lets the next call try again, as when the sound picker opens).
+  std::shared_ptr<const Sf2Index> sf2_index(const std::string& file, std::string* error = nullptr);
+  void forget_sf2_errors() { sf2_index_errors_.clear(); }
+  // A SoundFont preset's zones and envelope ("soundfonts/GM.sf2#0:1"), from the index alone: at
+  // once, while its samples load in the background (load_multisample).
+  bool sf2_preset(const std::string& ref, Multisample& out, std::string& error);
+  // A preset as shown: a SoundFont's "GM: Grand Piano", a preset file's name without its folder or
+  // extension.
+  std::string preset_name(const std::string& path) const;
+  // A preset's amp envelope onto the track's (a piano's release matters); the track's to change after.
+  static void apply_preset_envelope(Track& t, const Multisample& m);
+  // Drops presets waiting to load that no track uses now (a sound tried and passed over in the
+  // picker), so running down a list doesn't queue a load for each.
+  void drop_unused_loads();
+  // Says so when a track's SoundFont isn't in the soundfonts folder (a song opened, the app started).
+  void check_soundfonts();
   // Memory for samples: what's loaded, and what the platform allows (0: no limit).
   size_t sample_budget() const { return p_.sample_budget(); }
   // A note over the screen, a title and a paragraph, until A or B.
@@ -500,6 +518,8 @@ class App {
   void forget_plugin_screen(const PluginInstance* inst);  // closed first if `inst` is its plugin
 #endif
   std::map<std::string, std::shared_ptr<Multisample>> multisamples_;
+  std::map<std::string, std::shared_ptr<const Sf2Index>> sf2_indexes_;
+  std::map<std::string, std::string> sf2_index_errors_;
   std::map<std::string, std::string> multisample_errors_;
   std::map<std::string, int> multisample_missing_;
   std::unique_ptr<PresetLoader> loader_;

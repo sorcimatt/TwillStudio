@@ -1332,6 +1332,22 @@ bool Sdl2Platform::read_file(const char* name, std::vector<uint8_t>& out) {
   return ok;
 }
 
+bool Sdl2Platform::read_file_range(const char* name, uint64_t offset, size_t size, std::vector<uint8_t>& out) {
+  FILE* f = std::fopen(resolve(name).c_str(), "rb");
+  if (!f) return false;
+  // A 64-bit seek: on Windows a long is 32 bits, and a SoundFont can be bigger than 2 GB.
+#ifdef _WIN32
+  const bool sought = _fseeki64(f, int64_t(offset), SEEK_SET) == 0;
+#else
+  const bool sought = fseeko(f, off_t(offset), SEEK_SET) == 0;
+#endif
+  out.resize(size);
+  const bool ok = sought && std::fread(out.data(), 1, size, f) == size;
+  std::fclose(f);
+  if (!ok) out.clear();
+  return ok;
+}
+
 bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data) {
   // Write a temporary file, then rename it over the old one, so a crash or power loss mid-write
   // never leaves a half-written file.

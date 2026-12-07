@@ -559,6 +559,37 @@ worked out block by block with the engine's own gate formulas: its level, and it
 open the filter is), with how long the note lasts. Chiptune Arp shows the app's own envelope for it
 (no brightness); engines that make their own envelope say so instead.
 
+#### SoundFonts (this fork, 2026-12-07)
+
+- **What:** `.sf2` files in `soundfonts/` play on a track. The sound picker has a group per
+  file ("SoundFont: GM"), listing its presets by name, bank and program. With no file there is a
+  single row, "SoundFont: none yet", which says where to put them. On the Sound page the
+  multisampler's preset row reads "SoundFont" and opens the picker.
+- **How:** a SoundFont preset is a Multi-mode sampler whose preset is `soundfonts/GM.sf2#0:1`
+  (bank:program). The reader (`model/Sf2.cpp`, written from the SoundFont 2.04 specification, so
+  no third-party code) turns the preset's zones into the multisample model:
+  - key and velocity ranges, root, tuning, scale tuning, attenuation (×0.4, as EMU and FluidSynth
+    do), pan, sample offsets and loops;
+  - the volume envelope of the zone at middle C becomes the track's;
+  - drums (bank 128) play as one-shots.
+  Polyphony, voice stealing and the helper threads are the multisampler's own. A left/right
+  pair becomes one stereo sample (one voice a note), whether linked or two mono samples
+  mirrored hard left and right. Not played, and said in the notice: filter, LFOs and
+  modulation envelopes, exclusive classes, and the modulators.
+- **Memory:** nothing reads the file whole. The index (pdta) is read once; each sample is read by
+  its own byte range (`Platform::read_file_range`) when a preset that plays it loads. Samples stay
+  at their own rate, 16-bit (the zone's tune makes up the rate), so a loop's length stays exact
+  and a 22 kHz sample takes half the memory of one resampled to 48 kHz. What a preset needs is
+  known from the index, so the device's sample budget refuses it before a byte is read. The
+  file's size doesn't matter, only the presets in use.
+- **Songs:** the track chunk stores an empty preset, and an `SFNT` chunk (version 1: track,
+  preset) holds the SoundFont. Builds that don't know `SFNT` skip it and read an empty,
+  silent multisampler.
+- **Missing file:** when a song opens or the app starts, a message names the missing file and
+  counts the tracks that are silent. The Sound page says "isn't in the soundfonts folder".
+- Not read: SF3 (compressed) files and ROM samples, each refused with a reason; 24-bit `sm24`
+  data (the 16-bit part plays).
+
 #### MIDI Out
 
 - Sends the track's notes, velocities and two assignable CC lanes to a MIDI channel, for sequencing

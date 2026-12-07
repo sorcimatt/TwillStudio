@@ -13,6 +13,7 @@
 #include "engine/PlaitsVoice.h"
 #include "engine/Sample.h"
 #include "model/FmBank.h"
+#include "model/Sf2.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks, for their patch names
 
 namespace twill {
@@ -348,14 +349,16 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     if (t.sampler.mode == SamplerMode::Multi) {
       // A multisample: its preset, what's in it, and what of it isn't played.
       Row preset;
-      preset.label = "Library preset";
+      // A SoundFont's preset is chosen in the sound picker, where its file's presets are listed.
+      const bool soundfont = is_sf2_ref(t.sampler.preset);
+      preset.label = soundfont ? "SoundFont" : "Library preset";
       preset.value = [&app, track] {
         const std::string& s = app.project().tracks[size_t(track)].sampler.preset;
         if (s.empty()) return std::string("(none: press A)");
-        std::string name = file_name(s);
-        return name.substr(0, name.find_last_of('.'));
+        return app.preset_name(s);
       };
-      preset.press = [this, &app, track] {
+      preset.press = [this, &app, track, soundfont] {
+        if (soundfont) return open_picker();
         // It loads in the background; the track takes it once it's ready (App::pick_multisample).
         open_browser([&app, track](const std::string& path) { app.pick_multisample(track, path); },
                      app.project().tracks[size_t(track)].sampler.preset, Browse::Presets);
@@ -853,15 +856,44 @@ void InstrumentView::picker_input() {
     take_back();
     Track t = app.project().tracks[size_t(track)];
     apply_picker_item(t, it);
+    picker_waiting_.clear();
+    if (it.kind == PickerItem::Kind::SoundFont) {
+      // Its envelope from the file's index, in the same step (so B takes all of it back); its
+      // samples load in the background, and it's heard once they have.
+      Multisample m;
+      std::string err;
+      if (app.sf2_preset(it.bank, m, err)) App::apply_preset_envelope(t, m);
+      else app.message(err);
+    }
     const uint64_t before = h.revision();
     h.change_track(track, t);
     if (h.revision() != before) {
       picker_edits_ = 1;
       picker_revision_ = h.revision();
     }
-    if (t.instrument != InstrumentType::MidiOut) app.audition(track, audition_note());
+    if (it.kind == PickerItem::Kind::SoundFont) {
+      app.drop_unused_loads();  // the one tried before, if it hasn't started loading
+      app.retry_multisample(it.bank);
+      if (app.load_multisample(it.bank)) app.audition(track, audition_note());
+      else if (app.multisample_loading(it.bank)) picker_waiting_ = it.bank;
+    } else if (t.instrument != InstrumentType::MidiOut) {
+      app.audition(track, audition_note());
+    }
     app.invalidate_all();  // the top bar and track names show it too
   };
+  // A SoundFont preset tried a moment ago, heard now that its samples are in.
+  if (!picker_waiting_.empty()) {
+    std::string err;
+    if (app.project().tracks[size_t(track)].sampler.preset != picker_waiting_) {
+      picker_waiting_.clear();
+    } else if (app.load_multisample(picker_waiting_, &err)) {
+      picker_waiting_.clear();
+      app.audition(track, audition_note());
+    } else if (!app.multisample_loading(picker_waiting_)) {
+      picker_waiting_.clear();
+      if (!err.empty()) app.message(err);
+    }
+  }
   // Up/Down one at a time (wrapping), ten with R held (stopping at the ends).
   auto move = [&](int& sel, int n) {
     const int was = sel;
@@ -882,6 +914,10 @@ void InstrumentView::picker_input() {
     if (in.pressed(kA) && !picker_groups_.empty()) {
       const PickerGroup& g = picker_groups_[size_t(pick_group_)];
       if (g.items.empty()) {
+        if (g.action.kind == PickerItem::Kind::SoundFontNote) {  // only says something
+          app.message(g.action.where, 6);
+          return;
+        }
         if (g.action.kind == PickerItem::Kind::BankFiles) {
           // Any bank file: its sounds are then on the Patch row.
           close();
@@ -1317,8 +1353,7 @@ void InstrumentView::draw_zones(Canvas& c, const Rect& r, const Track& t) {
   }
   std::string err;
   const Multisample* m = app_.load_multisample(t.sampler.preset, &err);
-  std::string name = file_name(t.sampler.preset);
-  name = name.substr(0, name.find_last_of('.'));
+  const std::string name = app_.preset_name(t.sampler.preset);
   c.text(fb, x, r.y + int(app_.u(22)), name.c_str(), th.text);
   if (!m) {
     std::string lname;

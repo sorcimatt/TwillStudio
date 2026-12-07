@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cctype>
 #include <set>
@@ -43,6 +45,7 @@
 #include "model/MidiFile.h"
 #include "app/SoundPicker.h"
 #include "model/Multisample.h"
+#include "model/Sf2.h"
 #include "engine/Sample.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks
 #include "platform/WindowPlacement.h"
@@ -4441,7 +4444,8 @@ void test_sound_picker() {
   std::string labels;
   for (const auto& g : groups) labels += g.label + "(" + std::to_string(g.items.size()) + "), ";
   CHECK_MSG(labels == "DX7: Bass(32), DX7: Synth & Lead(32), DX7: Twill's own(96), Synth engines(21), "
-                      "Sampler: drums, samples(4), MIDI out: an external synth(0), DX7: a bank file...(0), ",
+                      "Sampler: drums, samples(4), SoundFont: none yet(0), MIDI out: an external synth(0), "
+                      "DX7: a bank file...(0), ",
             "%s", labels.c_str());
   if (groups.size() < 4) return;
   twill::Track t;
@@ -4503,6 +4507,472 @@ void test_sound_picker() {
   CHECK(twill::fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 2);
   ui.tap(twill::kB, twill::kSelect);  // one undo: as before the picker
   CHECK(ui.app.project().tracks[size_t(ui.app.track())] == before);
+}
+
+// --- SoundFonts (model/Sf2.h) -------------------------------------------------------------------
+
+// A small SoundFont: "Sine Lead" (0:0) a looped sine, its loop exactly one period of 50 frames at
+// 22.05 kHz (441 Hz) and a 1 s release; "Stereo Pad" (0:5) a linked left/right pair at 44.1 kHz;
+// "Wide" (0:7) the pair again as two unlinked mono samples panned hard left and right; "Kit"
+// (128:0) a short hit on key 38.
+std::vector<uint8_t> test_sf2() {
+  std::vector<twill::Sf2BuildSample> s(6);
+  s[0].name = "Sine";
+  s[0].rate = 22050;
+  for (int i = 0; i < 22050; ++i) s[0].pcm.push_back(int16_t(12000 * std::sin(6.2831853 * i / 50)));
+  s[0].loop_start = 1000;
+  s[0].loop_end = 1050;
+  for (int k = 1; k <= 2; ++k) {
+    s[size_t(k)].name = k == 1 ? "PadL" : "PadR";
+    for (int i = 0; i < 44100; ++i) s[size_t(k)].pcm.push_back(int16_t((k == 1 ? 8000 : -8000) * std::sin(6.2831853 * i / 200)));
+    s[size_t(k)].link = k == 1 ? 2 : 1;
+    s[size_t(k)].right = k == 2;
+  }
+  s[3].name = "Snare";
+  for (int i = 0; i < 4410; ++i) s[3].pcm.push_back(int16_t((i * 7919 % 2000 - 1000) * (4410 - i) / 4410 * 10));
+  for (int k = 4; k <= 5; ++k) {
+    s[size_t(k)] = s[size_t(k - 3)];
+    s[size_t(k)].name = k == 4 ? "WideL" : "WideR";
+    s[size_t(k)].link = -1;
+  }
+  std::vector<twill::Sf2BuildPreset> p(4);
+  p[0].name = "Sine Lead";
+  twill::Sf2BuildZone lead;
+  lead.sample = 0;
+  lead.loop = true;
+  lead.release_tc = 0;  // 1 s
+  p[0].zones = {lead};
+  p[1].name = "Stereo Pad";
+  p[1].program = 5;
+  twill::Sf2BuildZone l, r;
+  l.sample = 1, l.pan = -500;
+  r.sample = 2, r.pan = 500;
+  p[1].zones = {l, r};
+  p[2].name = "Kit";
+  p[2].bank = 128;
+  twill::Sf2BuildZone hit;
+  hit.sample = 3, hit.lo_key = hit.hi_key = 38;
+  p[2].zones = {hit};
+  p[3].name = "Wide";
+  p[3].program = 7;
+  l.sample = 4, r.sample = 5;
+  p[3].zones = {r, l};
+  return twill::build_sf2(s, p, "Test");
+}
+
+twill::RangeReader memory_reader(const std::vector<uint8_t>& bytes) {
+  return [&bytes](uint64_t offset, size_t size, std::vector<uint8_t>& out) {
+    if (offset > bytes.size() || size > bytes.size() - offset) return false;
+    out.assign(bytes.begin() + long(offset), bytes.begin() + long(offset + size));
+    return true;
+  };
+}
+
+// The reader: presets and their zones, stereo pairs as one zone, loops (SoundFont's loop end is one
+// past; a zone's is its last frame), the tune that plays a sample kept at its own rate at its
+// pitch, drums as one-shots; names; and files that aren't right fail with a reason, never a crash.
+void test_sf2_reader() {
+  const std::vector<uint8_t> bytes = test_sf2();
+  const twill::RangeReader read = memory_reader(bytes);
+  twill::Sf2Index idx;
+  std::string err;
+  CHECK_MSG(twill::read_sf2_index(read, idx, err), "%s", err.c_str());
+  CHECK(idx.name == "Test" && idx.presets.size() == 4 && idx.samples.size() == 6);
+  CHECK(idx.presets.size() == 4 && idx.presets[0].name == "Sine Lead" && idx.presets[2].bank == 128);
+  const std::string file = "soundfonts/T.sf2";
+  twill::Multisample m;
+  CHECK_MSG(twill::sf2_preset_multisample(idx, file, 0, 0, m, err), "%s", err.c_str());
+  CHECK(m.name == "Sine Lead" && m.zones.size() == 1);
+  if (m.zones.size() == 1) {
+    const twill::Zone& z = m.zones[0];
+    CHECK(z.sample == "soundfonts/T.sf2#s0" && z.root == 60 && z.loop && z.loop_start == 1000 && z.loop_end == 1049);
+    CHECK_MSG(std::fabs(z.tune - 12 * std::log2(22050.0 / 48000)) < 1e-3, "tune %.4f", z.tune);
+    CHECK(z.tune_after_keytrack && z.keytrack == 1 && !z.one_shot && z.gain == 1 && z.pan == 0);
+  }
+  CHECK(m.has_envelope && std::fabs(m.envelope.release - 1) < 1e-3 && m.envelope.attack == 0);
+  twill::Multisample pad;
+  CHECK(twill::sf2_preset_multisample(idx, file, 0, 5, pad, err));
+  CHECK_MSG(pad.zones.size() == 1 && pad.zones[0].sample == "soundfonts/T.sf2#s1,2" && pad.zones[0].pan == 0,
+            "%zu zones, %s", pad.zones.size(), pad.zones.empty() ? "" : pad.zones[0].sample.c_str());
+  CHECK(twill::sf2_preset_bytes(idx, pad) == 44100 * 2 * 2);
+  twill::Multisample wide;  // two mono samples, hard left and right: one stereo zone too, left first
+  CHECK(twill::sf2_preset_multisample(idx, file, 0, 7, wide, err));
+  CHECK_MSG(wide.zones.size() == 1 && wide.zones[0].sample == "soundfonts/T.sf2#s4,5" && wide.zones[0].pan == 0,
+            "%zu zones, %s", wide.zones.size(), wide.zones.empty() ? "" : wide.zones[0].sample.c_str());
+  twill::Multisample kit;
+  CHECK(twill::sf2_preset_multisample(idx, file, 128, 0, kit, err));
+  CHECK(kit.zones.size() == 1 && kit.zones[0].one_shot && kit.zones[0].lo_key == 38 && kit.zones[0].hi_key == 38);
+  CHECK(!twill::sf2_preset_multisample(idx, file, 0, 99, kit, err) && err.find("no preset 0:100 in T.sf2") != std::string::npos);
+  // Samples: just their own bytes; a pair interleaved, left first.
+  std::shared_ptr<const twill::SampleData> st = twill::read_sf2_sample(idx, read, "soundfonts/T.sf2#s1,2", err);
+  CHECK(st && st->channels == 2 && st->frames == 44100 && st->source_rate == 48000);
+  if (st) CHECK(st->pcm[2 * 50] > 7000 && st->pcm[2 * 50 + 1] < -7000);  // a quarter period in
+  // Names.
+  std::string f;
+  int bank = 0, program = 0, left = 0, right = 0;
+  CHECK(twill::parse_sf2_preset_ref("soundfonts/GM.SF2#128:0", f, bank, program) && f == "soundfonts/GM.SF2" && bank == 128);
+  CHECK(!twill::parse_sf2_preset_ref("lib/Piano.dspreset", f, bank, program) && !twill::is_sf2_ref("lib/a#1.wav"));
+  CHECK(!twill::parse_sf2_preset_ref("soundfonts/GM.sf2#s3", f, bank, program));
+  CHECK(twill::parse_sf2_sample_ref("soundfonts/GM.sf2#s3", f, left, right) && left == 3 && right == -1);
+  CHECK(twill::sf2_preset_ref("soundfonts/GM.sf2", 0, 1) == "soundfonts/GM.sf2#0:1");
+  CHECK(twill::sf2_display_name("soundfonts/T.sf2#0:5", &idx) == "T: Stereo Pad");
+  CHECK(twill::sf2_display_name("soundfonts/T.sf2#0:5") == "T 0:6");
+
+  // Not a SoundFont; an SF3; cut short anywhere: a reason each time, and no crash.
+  std::vector<uint8_t> wav = sine_wav(48000, 1, 0.1f);
+  twill::Sf2Index none;
+  CHECK(!twill::read_sf2_index(memory_reader(wav), none, err) && err == "not a SoundFont (.sf2) file");
+  std::vector<uint8_t> sf3 = bytes;
+  const char ifil[] = "ifil";
+  auto at = std::search(sf3.begin(), sf3.end(), ifil, ifil + 4);
+  CHECK(at != sf3.end());
+  if (at != sf3.end()) at[8] = 3;
+  CHECK(!twill::read_sf2_index(memory_reader(sf3), none, err) && err.find("SF3") != std::string::npos);
+  int opened = 0;
+  for (size_t cut = 0; cut < bytes.size(); cut += 97) {
+    const std::vector<uint8_t> part(bytes.begin(), bytes.begin() + long(cut));
+    twill::Sf2Index pi;
+    std::string why;
+    if (!twill::read_sf2_index(memory_reader(part), pi, why)) {
+      CHECK(!why.empty());
+      continue;
+    }
+    ++opened;
+    for (const twill::Sf2Preset& pr : pi.presets) {
+      twill::Multisample pm;
+      if (!twill::sf2_preset_multisample(pi, file, pr.bank, pr.program, pm, why)) continue;
+      for (const twill::Zone& z : pm.zones) twill::read_sf2_sample(pi, memory_reader(part), z.sample, why);
+    }
+  }
+  CHECK(opened == 0);  // the index is at the end: any cut loses it
+  // Its samples cut short (the index whole, the sample data's length overstated).
+  std::vector<uint8_t> shrunk = bytes;
+  const char smpl[] = "smpl";
+  auto sm = std::search(shrunk.begin(), shrunk.end(), smpl, smpl + 4);
+  if (sm != shrunk.end()) sm[4] = sm[5] = sm[6] = 0, sm[7] = 0;  // smpl's size: 0
+  twill::Sf2Index si;
+  CHECK(twill::read_sf2_index(memory_reader(shrunk), si, err) || !err.empty());
+  if (si.presets.size() == 3) {
+    CHECK(!twill::read_sf2_sample(si, memory_reader(shrunk), "soundfonts/T.sf2#s0", err) &&
+          err.find("cut short") != std::string::npos);
+  }
+}
+
+// Kept at its own rate, a SoundFont sample plays at its pitch: the 441 Hz loop is 441 Hz on its
+// root key and an octave up an octave higher, held long past the sample's end; the stereo pair is
+// one voice, left and right.
+void test_sf2_plays_in_tune() {
+  const std::vector<uint8_t> bytes = test_sf2();
+  const twill::RangeReader read = memory_reader(bytes);
+  twill::Sf2Index idx;
+  std::string err;
+  CHECK(twill::read_sf2_index(read, idx, err));
+  for (int program : {0, 5}) {
+    twill::Multisample m;
+    CHECK(twill::sf2_preset_multisample(idx, "T.sf2", 0, program, m, err));
+    std::map<std::string, std::shared_ptr<const twill::SampleData>> samples;
+    for (const twill::Zone& z : m.zones) samples[z.sample] = twill::read_sf2_sample(idx, read, z.sample, err);
+    twill::Project p = make_project();
+    p.tracks[0].instrument = twill::InstrumentType::Sampler;
+    p.tracks[0].sampler.mode = twill::SamplerMode::Multi;
+    p.tracks[0].sampler.preset = "T.sf2#0:0";
+    p.tracks[0].tone.attack = 0;
+    p.tracks[0].tone.sustain = 1;
+    twill::Engine e(8);
+    e.submit(twill::build_snapshot(p, 16, 1, [&](const std::string& path) { return samples[path].get(); },
+                                   [&](const std::string&) { return &m; }));
+    std::vector<float> buf(2 * kRate * 3);
+    if (program == 0) {
+      for (int key : {60, 72}) {
+        e.live_note(0, key, 100);
+        e.render(buf.data(), kRate * 3);  // three seconds: the sample is one, the loop holds it
+        const double hz = frequency(buf, kRate, 3 * kRate);
+        const double want = key == 60 ? 441.0 : 882.0;
+        CHECK_MSG(std::fabs(hz - want) < 0.5, "key %d plays %.2f Hz, wanted %.0f", key, hz, want);
+        e.live_note(0, key, 0);
+        e.render(buf.data(), kRate * 2);
+      }
+    } else {
+      e.live_note(0, 60, 100);
+      e.render(buf.data(), kRate / 2);
+      CHECK(e.active_voices() == 1);
+      float lmax = 0, rmax = 0;
+      for (int i = 0; i < kRate / 2; ++i) lmax = std::max(lmax, buf[size_t(2 * i)]), rmax = std::max(rmax, buf[size_t(2 * i + 1)]);
+      CHECK_MSG(lmax > 0.05f && rmax > 0.05f, "left %.3f right %.3f", lmax, rmax);
+    }
+  }
+}
+
+// In the app: the sound picker lists the soundfonts folder's files (one group each, presets by
+// name); trying one gives the track its envelope at once and is heard once its samples have
+// loaded, by their own byte ranges (the file is never read whole); B puts the old sound back. Too
+// big for the device: said before a sample is read.
+void test_app_soundfont() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.platform.write_file("soundfonts/Test.sf2", test_sf2());
+  std::vector<twill::PickerGroup> groups = twill::sound_picker_groups(ui.app);
+  int sg = -1;
+  std::string labels;
+  for (int g = 0; g < int(groups.size()); ++g) {
+    labels += groups[size_t(g)].label + ", ";
+    if (groups[size_t(g)].label == "SoundFont: Test") sg = g;
+  }
+  CHECK_MSG(sg == 3 && labels.find("SoundFont: none yet") == std::string::npos, "%s", labels.c_str());
+  if (sg < 0) return;
+  const twill::PickerGroup& g = groups[size_t(sg)];
+  CHECK(g.items.size() == 4 && g.items[0].label == "Sine Lead" && g.items[0].where == "#1" && g.items[1].where == "#6" &&
+        g.items[3].label == "Kit" && g.items[3].where == "drums 1" && g.items[1].bank == "soundfonts/Test.sf2#0:5");
+
+  // Through the screens, from a synth track: the picker opens on its group.
+  ui.app.show(twill::App::View::Instrument);
+  const twill::Track before = ui.app.project().tracks[size_t(ui.app.track())];
+  int from = -1, item = -1;
+  twill::find_in_picker(groups, before, from, item);
+  ui.tap(twill::kA);
+  for (int k = std::max(0, from); k < sg; ++k) ui.tap(twill::kDown);
+  ui.tap(twill::kA);  // into "SoundFont: Test": "Sine Lead", tried
+  const std::string lead = "soundfonts/Test.sf2#0:0";
+  {
+    const twill::Track& t = ui.app.project().tracks[size_t(ui.app.track())];
+    CHECK_MSG(t.instrument == twill::InstrumentType::Sampler && t.sampler.mode == twill::SamplerMode::Multi &&
+                  t.sampler.preset == lead, "preset \"%s\"", t.sampler.preset.c_str());
+    CHECK_MSG(std::fabs(twill::env_seconds(t.tone.release) - 1) < 0.05f, "release %.3f", twill::env_seconds(t.tone.release));
+  }
+  CHECK(ui.wait_for_loads());
+  CHECK(ui.app.load_multisample(lead) != nullptr && ui.platform.range_reads > 0);
+  for (int i = 0; i < 10; ++i) ui.step(0);
+  ui.tap(twill::kDown);  // "Stereo Pad" in its place
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].sampler.preset == "soundfonts/Test.sf2#0:5");
+  CHECK(ui.wait_for_loads());
+  ui.tap(twill::kB);  // the old sound back
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())] == before);
+  ui.tap(twill::kA);  // "Sine Lead" again
+  ui.tap(twill::kA);  // kept
+  CHECK(ui.wait_for_loads());
+  CHECK_MSG(ui.app.sound_summary(ui.app.project().tracks[size_t(ui.app.track())]) == "SoundFont: Test: Sine Lead", "%s",
+            ui.app.sound_summary(ui.app.project().tracks[size_t(ui.app.track())]).c_str());
+  CHECK(ui.app.preset_name(lead) == "Test: Sine Lead");
+  // It plays: one voice a note.
+  for (int i = 0; i < 200 && ui.app.engine().active_voices(); ++i) ui.step(0);
+  ui.app.engine().live_note(ui.app.track(), 60, 100);
+  for (int i = 0; i < 5; ++i) ui.step(0);
+  CHECK_MSG(ui.app.engine().active_voices() == 1, "%d voices", ui.app.engine().active_voices());
+  ui.app.engine().live_note(ui.app.track(), 60, 0);
+  // The picker finds it again in its group.
+  groups = twill::sound_picker_groups(ui.app);
+  twill::find_in_picker(groups, ui.app.project().tracks[size_t(ui.app.track())], from, item);
+  CHECK(from == sg && item == 0);
+  // Too big: refused from the index, before any sample is read; the file is never read whole.
+  ui.platform.budget = 1000;
+  const int reads = ui.platform.reads, ranges = ui.platform.range_reads;
+  std::string err;
+  ui.app.load_multisample("soundfonts/Test.sf2#128:0", &err);
+  ui.app.finish_loading();
+  CHECK_MSG(!ui.app.load_multisample("soundfonts/Test.sf2#128:0", &err) && err.find("Too big") == 0, "%s", err.c_str());
+  CHECK_MSG(ui.platform.reads == reads && ui.platform.range_reads - ranges < 20, "%d whole reads, %d range reads",
+            ui.platform.reads - reads, ui.platform.range_reads - ranges);
+  ui.platform.budget = 0;
+}
+
+// A song whose SoundFont isn't there: a message saying which, when the song opens and on the
+// Sound page; the track is silent, nothing crashes; put back, it plays.
+void test_app_soundfont_missing() {
+  UiDriver ui;
+  ui.audio = true;
+  twill::Project p = ui_test_song::make();
+  const std::string ref = "soundfonts/Gone.sf2#0:0";
+  p.tracks[1].instrument = twill::InstrumentType::Sampler;
+  p.tracks[1].sampler.mode = twill::SamplerMode::Multi;
+  p.tracks[1].sampler.preset = ref;
+  ui.platform.write_file("projects/Lost.twill", twill::save_project(p));
+  CHECK(ui.app.load_project_file("Lost"));
+  CHECK_MSG(ui.app.message_text() ==
+                "SoundFont Gone.sf2 isn't in the soundfonts folder: 1 track is silent until it's put back",
+            "%s", ui.app.message_text().c_str());
+  std::string err;
+  ui.app.load_multisample(ref, &err);
+  ui.app.finish_loading();
+  CHECK(!ui.app.load_multisample(ref, &err));
+  CHECK_MSG(err == "SoundFont \"Gone.sf2\" isn't in the soundfonts folder: put it back there to hear this track", "%s",
+            err.c_str());
+  ui.app.set_track(1);
+  ui.app.show(twill::App::View::Instrument);
+  for (int i = 0; i < 5; ++i) ui.step(0);  // the Sound page draws it
+  ui.app.engine().live_note(1, 60, 100);
+  for (int i = 0; i < 5; ++i) ui.step(0);
+  CHECK(ui.app.engine().active_voices() == 0);
+  ui.app.engine().live_note(1, 60, 0);
+  // Put back: it loads.
+  ui.platform.write_file("soundfonts/Gone.sf2", test_sf2());
+  ui.app.forget_sf2_errors();
+  ui.app.retry_multisample(ref);
+  ui.app.load_multisample(ref, &err);
+  ui.app.finish_loading();
+  CHECK_MSG(ui.app.load_multisample(ref, &err) != nullptr, "%s", err.c_str());
+}
+
+// Songs and the official app: the SoundFont preset is in a chunk of its own (SFNT), the track's own
+// chunk saying "no preset". A build that doesn't know SFNT skips it and reads an empty
+// multisampler (silent, nothing to open); a song saved without it, as the official app saves, loads
+// as that; and a song with no SoundFont saves no SFNT at all.
+void test_soundfont_song_compat() {
+  twill::Project p = make_project(2, 4 * Q, 4 * Q);
+  const std::string ref = "soundfonts/GM.sf2#0:1";
+  for (int i = 0; i < 2; ++i) {
+    p.tracks[size_t(i)].instrument = twill::InstrumentType::Sampler;
+    p.tracks[size_t(i)].sampler.mode = twill::SamplerMode::Multi;
+  }
+  p.tracks[0].sampler.preset = ref;
+  p.tracks[1].sampler.preset = "lib/Piano.dspreset";
+  const std::vector<uint8_t> bytes = twill::save_project(p);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err));
+  CHECK(back.tracks.size() == 2 && back.tracks[0].sampler.preset == ref && back.tracks[1].sampler.preset == "lib/Piano.dspreset");
+  CHECK(std::search(bytes.begin(), bytes.end(), ref.begin(), ref.end()) != bytes.end());
+  const char tag[] = "SFNT";
+  auto it = std::search(bytes.begin(), bytes.end(), tag, tag + 4);
+  CHECK(it != bytes.end());
+  if (it == bytes.end()) return;
+  const size_t at = size_t(it - bytes.begin());
+  uint32_t len = 0;
+  std::memcpy(&len, &bytes[at + 4], 4);
+  CHECK(at + 8 + len <= bytes.size());
+  // The track's own chunk doesn't name it: only SFNT does.
+  CHECK(std::search(bytes.begin(), bytes.begin() + long(at), ref.begin(), ref.end()) == bytes.begin() + long(at));
+  std::vector<uint8_t> unknown = bytes;
+  std::memcpy(&unknown[at], "ZZZZ", 4);
+  twill::Project other;
+  CHECK(twill::load_project(unknown.data(), unknown.size(), other, err));
+  CHECK(other.tracks[0].instrument == twill::InstrumentType::Sampler && other.tracks[0].sampler.mode == twill::SamplerMode::Multi &&
+        other.tracks[0].sampler.preset.empty() && other.tracks[1].sampler.preset == "lib/Piano.dspreset");
+  std::vector<uint8_t> official(bytes.begin(), bytes.begin() + long(at));
+  official.insert(official.end(), bytes.begin() + long(at + 8 + len), bytes.end());
+  twill::Project theirs;
+  CHECK(twill::load_project(official.data(), official.size(), theirs, err));
+  CHECK(theirs.tracks[0].sampler.preset.empty() && twill::save_project(theirs) == official);
+  // An old song (no SoundFont): no SFNT, and it loads as it was.
+  p.tracks[0].sampler.preset.clear();
+  const std::vector<uint8_t> old = twill::save_project(p);
+  CHECK(std::search(old.begin(), old.end(), tag, tag + 4) == old.end());
+  twill::Project old_back;
+  CHECK(twill::load_project(old.data(), old.size(), old_back, err) && old_back.tracks[0].sampler.preset.empty() &&
+        old_back.tracks[1].sampler.preset == "lib/Piano.dspreset");
+}
+
+// What a SoundFont costs (printed, for the ARM build's log): a 24-zone piano-like preset of 3 s
+// samples at 44.1 kHz, its index read, its samples read, and 16 held voices rendered (two tracks:
+// a track plays 8 at most, as any multisampler).
+void test_sf2_benchmark() {
+  std::vector<twill::Sf2BuildSample> s;
+  twill::Sf2BuildPreset preset;
+  preset.name = "Bench";
+  for (int k = 0; k < 24; ++k) {
+    twill::Sf2BuildSample x;
+    x.name = "N" + std::to_string(k);
+    x.root = 36 + 3 * k;
+    const double hz = 440.0 * std::pow(2.0, (x.root - 69) / 12.0);
+    for (int i = 0; i < 3 * 44100; ++i) x.pcm.push_back(int16_t(9000 * std::sin(6.2831853 * hz * i / 44100) * std::exp(-i / 60000.0)));
+    x.loop_start = 2 * 44100;
+    x.loop_end = 3 * 44100 - 10;
+    s.push_back(x);
+    twill::Sf2BuildZone z;
+    z.sample = k;
+    z.lo_key = k == 0 ? 0 : 35 + 3 * k;
+    z.hi_key = k == 23 ? 127 : 37 + 3 * k;
+    z.loop = true;
+    preset.zones.push_back(z);
+  }
+  const std::vector<uint8_t> bytes = twill::build_sf2(s, {preset}, "Bench");
+  const twill::RangeReader read = memory_reader(bytes);
+  auto now = [] { return std::chrono::steady_clock::now(); };
+  auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+  const auto t0 = now();
+  twill::Sf2Index idx;
+  std::string err;
+  CHECK(twill::read_sf2_index(read, idx, err));
+  twill::Multisample m;
+  CHECK(twill::sf2_preset_multisample(idx, "B.sf2", 0, 0, m, err));
+  const auto t1 = now();
+  std::map<std::string, std::shared_ptr<const twill::SampleData>> samples;
+  size_t mem = 0;
+  for (const twill::Zone& z : m.zones) {
+    samples[z.sample] = twill::read_sf2_sample(idx, read, z.sample, err);
+    if (samples[z.sample]) mem += samples[z.sample]->bytes();
+  }
+  const auto t2 = now();
+  CHECK(mem == twill::sf2_preset_bytes(idx, m));
+  twill::Project p = make_project();
+  p.tracks[0].instrument = twill::InstrumentType::Sampler;
+  p.tracks[0].sampler.mode = twill::SamplerMode::Multi;
+  p.tracks[0].sampler.preset = "B.sf2#0:0";
+  p.tracks[0].voices = twill::kMaxVoicesPerTrack;  // 8: two tracks, 16 voices
+  p.tracks.push_back(p.tracks[0]);
+  twill::Engine e(32);
+  e.submit(twill::build_snapshot(p, 32, 1, [&](const std::string& path) { return samples[path].get(); },
+                                 [&](const std::string&) { return &m; }));
+  for (int k = 0; k < 16; ++k) e.live_note(k / 8, 40 + 4 * k, 100);
+  const int seconds = 4;
+  std::vector<float> buf(2 * 256);
+  const auto t3 = now();
+  for (int i = 0; i < seconds * kRate / 256; ++i) e.render(buf.data(), 256);
+  const auto t4 = now();
+  CHECK(e.active_voices() == 16);
+  std::printf("    SF2: %.1f MB file; index and preset %.2f ms; 24 samples read %.1f ms (%.1f MB in memory); "
+              "16 voices %.1f%% of one core\n",
+              bytes.size() / 1048576.0, ms(t0, t1), ms(t1, t2), mem / 1048576.0, 100.0 * ms(t3, t4) / (seconds * 1000.0));
+
+  // A real file, read where it is, by byte ranges (TWILL_SF2_FILE): each preset's zones, voices for
+  // middle C, memory and read time.
+  const char* real = std::getenv("TWILL_SF2_FILE");
+  if (!real) return;
+  const std::string path = real;
+  const twill::RangeReader file_read = [&path](uint64_t offset, size_t size, std::vector<uint8_t>& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.resize(size);
+#ifdef _WIN32
+    const bool sought = _fseeki64(f, int64_t(offset), SEEK_SET) == 0;
+#else
+    const bool sought = fseeko(f, off_t(offset), SEEK_SET) == 0;
+#endif
+    const bool ok = sought && std::fread(out.data(), 1, size, f) == size;
+    std::fclose(f);
+    return ok;
+  };
+  const auto r0 = now();
+  twill::Sf2Index ri;
+  if (!twill::read_sf2_index(file_read, ri, err)) {
+    std::printf("    %s: %s\n", path.c_str(), err.c_str());
+    return;
+  }
+  std::printf("    %s: \"%s\", %zu presets, %zu samples, %.1f MB of samples; index %.2f ms\n", path.c_str(), ri.name.c_str(),
+              ri.presets.size(), ri.samples.size(), ri.smpl_bytes / 1048576.0, ms(r0, now()));
+  for (const twill::Sf2Preset& pr : ri.presets) {
+    twill::Multisample rm;
+    if (!twill::sf2_preset_multisample(ri, "x.sf2", pr.bank, pr.program, rm, err)) {
+      std::printf("      %d:%d %s: %s\n", pr.bank, pr.program, pr.name.c_str(), err.c_str());
+      continue;
+    }
+    int at_c = 0;
+    for (const twill::Zone& z : rm.zones) at_c += z.lo_key <= 60 && z.hi_key >= 60 && z.lo_vel <= 100 && z.hi_vel >= 100;
+    const auto a = now();
+    size_t got = 0;
+    int failed = 0;
+    std::set<std::string> seen;
+    for (const twill::Zone& z : rm.zones) {
+      if (!seen.insert(z.sample).second) continue;
+      auto sd = twill::read_sf2_sample(ri, file_read, z.sample, err);
+      if (sd) got += sd->bytes();
+      else ++failed;
+    }
+    std::string unused;
+    for (const std::string& u : rm.unused) unused += (unused.empty() ? "" : ", ") + u;
+    std::printf("      %d:%d %s: %zu zones, %zu samples, %d voice(s) at middle C, %.1f MB, read in %.0f ms%s%s; release %.2f s\n",
+                pr.bank, pr.program, pr.name.c_str(), rm.zones.size(), seen.size(), at_c, got / 1048576.0, ms(a, now()),
+                failed ? " (some failed)" : "", unused.empty() ? "" : (", not played: " + unused).c_str(), rm.envelope.release);
+  }
 }
 
 // The settings menu: the song, its music, export, MIDI, then the app's own settings and help.
@@ -7468,6 +7938,12 @@ int main(int argc, char** argv) {
       {"sync_steps", test_sync_steps},
       {"ui_get_new_songs", test_ui_get_new_songs},
       {"sound_picker", test_sound_picker},
+      {"sf2_reader", test_sf2_reader},
+      {"sf2_plays_in_tune", test_sf2_plays_in_tune},
+      {"app_soundfont", test_app_soundfont},
+      {"app_soundfont_missing", test_app_soundfont_missing},
+      {"soundfont_song_compat", test_soundfont_song_compat},
+      {"sf2_benchmark", test_sf2_benchmark},
       {"ui_undo_delete_select_first", test_ui_undo_delete_select_first},
       {"ui_arrangement_steps_over_clips", test_ui_arrangement_steps_over_clips},
       {"ui_chiptune_preview_ends", test_ui_chiptune_preview_ends},

@@ -61,6 +61,7 @@ bool App::start() {
     scale_ = platform_scale_ * float(ui_size_) / 100;
   }
   if (int n = make_factory_sounds(p_)) p_.log("made %d factory sounds", n);
+  p_.make_dir(kSoundFontsFolder);  // where .sf2 files go (model/Sf2.h)
   std::vector<uint8_t> bytes;
   std::string error;
   bool loaded = p_.read_file(kAutosaveName, bytes) &&
@@ -71,6 +72,7 @@ bool App::start() {
   }
   open_.assign(project_.tracks.size(), Placement{});
   validate_open_clips();
+  check_soundfonts();
 
   engine_ = std::make_unique<Engine>(p_.max_voices(), p_.max_synth_voices());
   if (const int helpers = p_.audio_helper_threads(); helpers > 0) {
@@ -256,11 +258,11 @@ std::shared_ptr<const SampleData> App::load_sample(const std::string& path, std:
     if (error) *error = failed->second;
     return nullptr;
   }
-  std::vector<uint8_t> bytes;
-  std::string err;
-  std::shared_ptr<const SampleData> s;
-  if (!p_.read_file(path.c_str(), bytes)) err = "Can't read " + path;
-  else s = decode_sample(bytes.data(), bytes.size(), path.substr(path.find_last_of('/') + 1), err);
+  std::string err, file;
+  int left = 0, right = -1;
+  std::shared_ptr<const Sf2Index> index;
+  if (parse_sf2_sample_ref(path, file, left, right)) index = sf2_index(file, &err);
+  std::shared_ptr<const SampleData> s = err.empty() ? read_sample(p_, path, err, index.get()) : nullptr;
   if (!s) {
     sample_errors_[path] = err;
     if (error) *error = err;
@@ -326,9 +328,7 @@ bool App::multisample_loading(const std::string& path) const {
 
 bool App::loading_status(std::string& name, int& done, int& total) const {
   if (loader_->idle()) return false;
-  const std::string& path = loader_->path();
-  name = path.substr(path.find_last_of('/') + 1);
-  name = name.substr(0, name.find_last_of('.'));
+  name = preset_name(loader_->path());
   done = loader_->done();
   total = loader_->total();
   return true;
@@ -394,14 +394,7 @@ void App::pick_multisample(int track, const std::string& path) {
 void App::apply_pick(int track, const std::string& path, const Multisample& m) {
   Track t = project_.tracks[size_t(track)];
   t.sampler.preset = path;
-  // The preset's amp envelope becomes the track's (a piano's release matters); it's the track's
-  // to change after.
-  if (m.has_envelope) {
-    t.tone.attack = env_value(m.envelope.attack);
-    t.tone.decay = env_value(m.envelope.decay);
-    t.tone.sustain = m.envelope.sustain;
-    t.tone.release = env_value(m.envelope.release);
-  }
+  apply_preset_envelope(t, m);
   history_.change_track(track, t);
   const int missing = multisample_missing(path);
   // A track playing one note at a time can't play chords on it: worth saying, though how the
@@ -427,6 +420,86 @@ void App::apply_pick(int track, const std::string& path, const Multisample& m) {
     text += std::string(text.empty() ? "" : " ") + "This track plays one note at a time (Voices: " + voices_label(t.voices) +
             "). To play chords on it, raise Voices in the sound view.";
   show_notice(m.name + " loaded", text);
+}
+
+void App::apply_preset_envelope(Track& t, const Multisample& m) {
+  if (!m.has_envelope) return;
+  t.tone.attack = env_value(m.envelope.attack);
+  t.tone.decay = env_value(m.envelope.decay);
+  t.tone.sustain = m.envelope.sustain;
+  t.tone.release = env_value(m.envelope.release);
+}
+
+std::shared_ptr<const Sf2Index> App::sf2_index(const std::string& file, std::string* error) {
+  auto it = sf2_indexes_.find(file);
+  if (it != sf2_indexes_.end()) return it->second;
+  auto failed = sf2_index_errors_.find(file);
+  if (failed == sf2_index_errors_.end()) {
+    auto index = std::make_shared<Sf2Index>();
+    std::string err;
+    if (load_sf2_index(p_, file, *index, err)) return sf2_indexes_[file] = index;
+    p_.log("soundfont %s: %s", file.c_str(), err.c_str());
+    failed = sf2_index_errors_.emplace(file, err).first;
+  }
+  if (error) *error = failed->second;
+  return nullptr;
+}
+
+bool App::sf2_preset(const std::string& ref, Multisample& out, std::string& error) {
+  std::string file;
+  int bank = 0, program = 0;
+  if (!parse_sf2_preset_ref(ref, file, bank, program)) {
+    error = "Not a SoundFont preset";
+    return false;
+  }
+  std::shared_ptr<const Sf2Index> index = sf2_index(file, &error);
+  return index && sf2_preset_multisample(*index, file, bank, program, out, error);
+}
+
+std::string App::preset_name(const std::string& path) const {
+  if (is_sf2_ref(path)) {
+    std::string file;
+    int bank = 0, program = 0;
+    std::shared_ptr<const Sf2Index> index;
+    if (parse_sf2_preset_ref(path, file, bank, program)) {
+      auto it = sf2_indexes_.find(file);  // the name, if the file has been read; not read for it
+      if (it != sf2_indexes_.end()) index = it->second;
+    }
+    return sf2_display_name(path, index.get());
+  }
+  std::string name = path.substr(path.find_last_of('/') + 1);
+  return name.substr(0, name.find_last_of('.'));
+}
+
+void App::drop_unused_loads() {
+  for (auto it = load_queue_.begin(); it != load_queue_.end();) {
+    bool named = pick_.path == *it;
+    for (const Track& t : project_.tracks) named |= t.sampler.preset == *it;
+    it = named ? it + 1 : load_queue_.erase(it);
+  }
+}
+
+void App::check_soundfonts() {
+  std::vector<std::string> missing;
+  int tracks = 0;
+  for (const Track& t : project_.tracks) {
+    std::string file;
+    int bank = 0, program = 0;
+    if (!parse_sf2_preset_ref(t.sampler.preset, file, bank, program)) continue;
+    std::vector<uint8_t> first;
+    if (p_.read_file_range(file.c_str(), 0, 1, first)) continue;
+    ++tracks;
+    const std::string name = file.substr(file.find_last_of('/') + 1);
+    if (std::find(missing.begin(), missing.end(), name) == missing.end()) missing.push_back(name);
+  }
+  if (missing.empty()) return;
+  std::string names;
+  for (size_t i = 0; i < missing.size(); ++i)
+    names += (i == 0 ? "" : i + 1 == missing.size() ? " and " : ", ") + missing[i];
+  message("SoundFont " + names + (missing.size() == 1 ? " isn't" : " aren't") + " in the soundfonts folder: " +
+          std::to_string(tracks) + (tracks == 1 ? " track is" : " tracks are") + " silent until " +
+          (missing.size() == 1 ? "it's" : "they're") + " put back",
+          8);
 }
 
 void App::show_notice(std::string title, std::string text) {
@@ -1236,6 +1309,7 @@ void App::replace_project(Project p) {
   validate_open_clips();
   sync_engine();
   invalidate_all();
+  check_soundfonts();
 }
 
 bool App::load_project_file(const std::string& name) {
@@ -1819,6 +1893,8 @@ std::string App::sound_label(const Track& t) {
 }
 
 std::string App::sound_summary(const Track& t) {
+  if (t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi && is_sf2_ref(t.sampler.preset))
+    return "SoundFont: " + preset_name(t.sampler.preset);
   const int patch = t.instrument == InstrumentType::Macro ? fm_patch_index(t) : -1;
   if (patch < 0) return sound_name(t);
   const uint8_t* bank = t.fm_bank.empty() ? nullptr : load_fm_bank(t.fm_bank);

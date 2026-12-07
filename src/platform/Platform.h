@@ -2,6 +2,7 @@
 // this; nothing outside src/platform/ includes OS or SDL headers.
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -182,6 +183,15 @@ class Platform {
   // replaces the file whole or not at all.
   virtual bool read_file(const char* path, std::vector<uint8_t>& out) = 0;
   virtual bool write_file(const char* path, const std::vector<uint8_t>& data) = 0;
+  // `size` bytes of a file from `offset`: a SoundFont's samples, read without reading the whole
+  // file (they can be 100 MB or more). False if it can't, a short read included. Every platform
+  // here has its own; this fallback reads the whole file each time.
+  virtual bool read_file_range(const char* path, uint64_t offset, size_t size, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> all;
+    if (!read_file(path, all) || offset > all.size() || size > all.size() - offset) return false;
+    out.assign(all.begin() + std::ptrdiff_t(offset), all.begin() + std::ptrdiff_t(offset + size));
+    return true;
+  }
   struct DirEntry {
     std::string name;
     bool is_dir = false;

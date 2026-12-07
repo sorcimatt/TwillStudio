@@ -10,9 +10,19 @@
 
 #include "engine/Sample.h"
 #include "model/Multisample.h"
+#include "model/Sf2.h"
 #include "platform/Platform.h"
 
 namespace twill {
+
+// A SoundFont's index (model/Sf2.h), read by byte ranges, with why for a person if it can't be:
+// "isn't in the soundfonts folder" for a file that isn't there.
+bool load_sf2_index(Platform& p, const std::string& file, Sf2Index& out, std::string& error);
+
+// A sample by its name: a file (WAV, AIFF or FLAC), or a SoundFont's ("x.sf2#s12": only its own
+// bytes are read, with `index`, the file's index; null: it's read first). Null, with why.
+std::shared_ptr<const SampleData> read_sample(Platform& p, const std::string& path, std::string& error,
+                                              const Sf2Index* index = nullptr);
 
 class PresetLoader {
  public:

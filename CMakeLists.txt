@@ -88,6 +88,7 @@ add_library(twill_core STATIC
   src/model/DsPreset.cpp
   src/model/Multisample.cpp
   src/model/SfzPreset.cpp
+  src/model/Sf2.cpp
   src/platform/Midi.cpp
   src/sync/Json.cpp
   src/sync/Sync.cpp

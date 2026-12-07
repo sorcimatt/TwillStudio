@@ -8,6 +8,7 @@
 #include "app/FactorySounds.h"
 #include "engine/PlaitsVoice.h"
 #include "model/FmBank.h"
+#include "model/Sf2.h"
 #include "plaits/resources.h"  // the six-op FM engines' built-in banks
 
 namespace twill {
@@ -105,6 +106,52 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
     sampler.items.push_back(it);
   }
   groups.push_back(std::move(sampler));
+
+  // SoundFonts: a group for each .sf2 in the soundfonts folder, its presets by bank and program.
+  std::vector<Platform::DirEntry> fonts;
+  std::vector<std::string> names;
+  if (p.list_dir((p.data_dir() + kSoundFontsFolder).c_str(), fonts))
+    for (const Platform::DirEntry& f : fonts)
+      if (!f.is_dir && is_sf2_file(f.name)) names.push_back(f.name);
+  app.forget_sf2_errors();  // a file put right since is read again
+  for (const std::string& name : names) {
+    const std::string file = std::string(kSoundFontsFolder) + "/" + name;
+    const std::string stem = name.substr(0, name.size() - 4);
+    PickerGroup g;
+    g.label = "SoundFont: " + stem;
+    std::string err;
+    std::shared_ptr<const Sf2Index> index = app.sf2_index(file, &err);
+    if (!index) {
+      g.label += " (can't be read)";
+      g.action.kind = PickerItem::Kind::SoundFontNote;
+      g.action.where = err;
+      groups.push_back(std::move(g));
+      continue;
+    }
+    std::vector<Sf2Preset> presets = index->presets;
+    std::stable_sort(presets.begin(), presets.end(), [](const Sf2Preset& a, const Sf2Preset& b) {
+      return a.bank != b.bank ? a.bank < b.bank : a.program < b.program;
+    });
+    for (const Sf2Preset& pr : presets) {
+      PickerItem it;
+      it.kind = PickerItem::Kind::SoundFont;
+      it.label = pr.name.empty() ? "Preset " + std::to_string(pr.program + 1) : pr.name;
+      it.where = pr.bank == 128 ? "drums " + std::to_string(pr.program + 1)
+                 : pr.bank == 0 ? "#" + std::to_string(pr.program + 1)
+                                : "bank " + std::to_string(pr.bank) + " #" + std::to_string(pr.program + 1);
+      it.bank = sf2_preset_ref(file, pr.bank, pr.program);
+      g.items.push_back(it);
+    }
+    groups.push_back(std::move(g));
+  }
+  if (names.empty()) {
+    PickerGroup none;
+    none.label = "SoundFont: none yet";
+    none.action.kind = PickerItem::Kind::SoundFontNote;
+    none.action.where = "Put .sf2 files in the soundfonts folder (TwillStudio/soundfonts) to play them here";
+    groups.push_back(std::move(none));
+  }
+
   PickerGroup midi;
   midi.label = "MIDI out: an external synth";
   midi.action.kind = PickerItem::Kind::MidiOut;
@@ -136,8 +183,14 @@ void apply_picker_item(Track& t, const PickerItem& item) {
           std::all_of(std::begin(t.sampler.kit), std::end(t.sampler.kit), [](const KitSlot& k) { return k.sample.empty(); }))
         load_factory_kit(t.sampler);
       break;
+    case PickerItem::Kind::SoundFont:
+      t.instrument = InstrumentType::Sampler;
+      t.sampler.mode = SamplerMode::Multi;
+      t.sampler.preset = item.bank;
+      break;
     case PickerItem::Kind::MidiOut: t.instrument = InstrumentType::MidiOut; break;
-    case PickerItem::Kind::BankFiles: break;
+    case PickerItem::Kind::BankFiles:
+    case PickerItem::Kind::SoundFontNote: break;
   }
 }
 
@@ -151,8 +204,18 @@ void find_in_picker(const std::vector<PickerGroup>& groups, const Track& t, int&
     }
     for (int i = 0; i < int(pg.items.size()); ++i) {
       const PickerItem& it = pg.items[size_t(i)];
+      if (it.kind == PickerItem::Kind::SoundFont) {
+        if (t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi && t.sampler.preset == it.bank) {
+          group = g;
+          item = i;
+          return;
+        }
+        continue;
+      }
       if (it.kind == PickerItem::Kind::Sampler) {
-        if (t.instrument == InstrumentType::Sampler && t.sampler.mode == it.mode) {
+        // A SoundFont track is a multisampler too, but it's found in its own group.
+        if (t.instrument == InstrumentType::Sampler && t.sampler.mode == it.mode &&
+            !(it.mode == SamplerMode::Multi && is_sf2_ref(t.sampler.preset))) {
           group = g;
           item = i;
           return;
