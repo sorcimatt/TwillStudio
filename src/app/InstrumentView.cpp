@@ -1938,6 +1938,8 @@ Rect InstrumentView::bar_in(const Rect& rr) const {
   return Rect{rr.right() - int(app_.u(8)) - bw, rr.y + rr.h - int(app_.u(5)), bw, std::max(2, int(app_.u(2)))};
 }
 
+int InstrumentView::root_in_name(const std::string& path) { return note_in_name(path); }
+
 std::vector<std::string> InstrumentView::tooltip_at(int x, int y) {
   if (browsing() || recorder_open_) return {};
   std::vector<Row> list = rows();

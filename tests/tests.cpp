@@ -5814,6 +5814,89 @@ void test_ui_pc_pick_clips() {
   CHECK(arr.picked_count() == 0);
 }
 
+// Files dropped on a computer's window: a DX7 bank onto a synth track (copied into banks/Dropped;
+// the same file again isn't copied twice, another of the same name is "<name> 2"); a sample onto a
+// sampler track (its root from its name) or a kit's pad; a song opened (dropped twice over unsaved
+// changes); anything else, or a drop while a name is typed, says why not.
+void test_ui_pc_drop_files() {
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  auto drop = [&](const std::string& path) {
+    ui.platform.dropped.push_back(path);
+    ui.step(0);
+  };
+  auto& tracks = ui.app.project().tracks;
+  ui.platform.files["/outside/My Bank.syx"] = twill::make_fm_bank_sysex(plaits::fm_patches_table[2]);
+  ui.platform.files["/other/My Bank.syx"] = twill::make_fm_bank_sysex(plaits::fm_patches_table[1]);
+
+  // A bank on the Kick (a synth track): copied, set, the 6-op FM engine, the sound page shown; undoable.
+  ui.app.set_track(0);
+  drop("/outside/My Bank.syx");
+  CHECK(tracks[0].fm_bank == "banks/Dropped/My Bank.syx" && tracks[0].macro.engine >= 2 && tracks[0].macro.engine <= 4);
+  CHECK(ui.platform.files.count("banks/Dropped/My Bank.syx") == 1 && ui.app.view() == twill::App::View::Instrument);
+  CHECK(ui.app.message_text().rfind("Bank \"", 0) == 0);
+  ui.platform.commands.push_back(twill::Command::Undo);
+  ui.step(0);
+  CHECK(tracks[0].fm_bank.empty());
+  drop("/outside/My Bank.syx");  // the same file: the copy there is used
+  CHECK(tracks[0].fm_bank == "banks/Dropped/My Bank.syx" && ui.platform.files.count("banks/Dropped/My Bank 2.syx") == 0);
+  drop("/other/My Bank.syx");    // another file, the same name
+  CHECK(tracks[0].fm_bank == "banks/Dropped/My Bank 2.syx");
+  // One already in the data folder: used where it is.
+  ui.platform.write_file("banks/Mine.syx", twill::make_fm_bank_sysex(plaits::fm_patches_table[2]));
+  drop("/null/banks/Mine.syx");
+  CHECK(tracks[0].fm_bank == "banks/Mine.syx");
+
+  // A sample: on a synth track it says what it needs; on a sampler, its sample (root C3 from the
+  // name); on a kit, the selected pad's.
+  ui.platform.files["/outside/Pluck C3.wav"] = sine_wav(44100, 1, 0.1f);
+  drop("/outside/Pluck C3.wav");
+  CHECK(ui.app.message_text().rfind("A sample needs a sampler track", 0) == 0 && tracks[0].sampler.sample.empty());
+  twill::Track s = tracks[1];
+  s.instrument = twill::InstrumentType::Sampler;
+  s.sampler.mode = twill::SamplerMode::Single;
+  ui.app.history().change_track(1, s);
+  twill::Track k = tracks[2];
+  k.instrument = twill::InstrumentType::Sampler;
+  k.sampler.mode = twill::SamplerMode::Kit;
+  ui.app.history().change_track(2, k);
+  ui.app.set_track(1);
+  drop("/outside/Pluck C3.wav");
+  CHECK(tracks[1].sampler.sample == "samples/Dropped/Pluck C3.wav" && tracks[1].sampler.root == 48);
+  ui.app.set_track(2);
+  drop("/outside/Pluck C3.wav");
+  const int pad = ui.app.instrument().kit_slot();
+  CHECK(tracks[2].sampler.kit[pad].sample == "samples/Dropped/Pluck C3.wav");
+  CHECK(ui.app.message_text().find("on pad " + std::to_string(pad + 1)) != std::string::npos);
+
+  // Anything else: says what it can take. A broken bank: says so, changes nothing.
+  ui.platform.files["/outside/notes.txt"] = {1, 2, 3};
+  drop("/outside/notes.txt");
+  CHECK(ui.app.message_text().rfind("Can't use notes.txt", 0) == 0);
+  ui.platform.files["/outside/Broken.syx"] = {0xF0, 1, 2, 0xF7};
+  ui.app.set_track(0);
+  const std::string bank_before = tracks[0].fm_bank;
+  drop("/outside/Broken.syx");
+  CHECK(tracks[0].fm_bank == bank_before);
+
+  // A name being typed: not now.
+  ui.app.edit_track_name(0);
+  ui.step(0);
+  drop("/outside/My Bank.syx");
+  CHECK(ui.app.message_text().rfind("Finish what's open first", 0) == 0);
+  ui.tap(twill::kB);
+
+  // A song: the open one has unsaved changes, so the first drop asks; the second opens it.
+  twill::Project other = ui.app.project();
+  other.name = "Dropped song";
+  ui.platform.files["/outside/Dropped song.twill"] = twill::save_project(other);
+  drop("/outside/Dropped song.twill");
+  CHECK(ui.app.project().name != "Dropped song" && ui.app.message_text().rfind("Unsaved changes", 0) == 0);
+  drop("/outside/Dropped song.twill");
+  CHECK(ui.app.project().name == "Dropped song");
+  CHECK(ui.app.message_text() == "Opened \"Dropped song\": Ctrl+S keeps it in projects");
+}
+
 // A name on a computer is typed: the editor asks for typing, letters go in at the cursor, Backspace
 // takes the one before, other characters are left out, Enter (A) keeps the name; closing the
 // editor stops the typing.
@@ -5886,10 +5969,17 @@ void test_ui_handheld_no_pc_rows() {
   ui.drag(h0.x + 4, h0.bottom() - 1, h0.x + 4, h0.bottom() + h0.h);
   CHECK(ui.app.zoom(twill::Zoom::ArrangeTall) == 0 && ui.platform.cursor == twill::Platform::Cursor::Arrow);
   const std::string song = ui.app.project().name;
-  ui.platform.dropped.push_back("/null/elsewhere/Some song.twill");
-  ui.platform.dropped.push_back("/null/elsewhere/A bank.syx");
-  ui.step(0);
-  CHECK(ui.app.project().name == song && ui.platform.files.count("banks/A bank.syx") == 0);
+  twill::Project other = ui.app.project();
+  other.name = "Dropped song";
+  ui.platform.files["/outside/Dropped song.twill"] = twill::save_project(other);
+  ui.platform.files["/outside/A bank.syx"] = twill::make_fm_bank_sysex(plaits::fm_patches_table[2]);
+  for (int i = 0; i < 2; ++i) {
+    ui.platform.dropped.push_back("/outside/Dropped song.twill");
+    ui.platform.dropped.push_back("/outside/A bank.syx");
+    ui.step(0);
+  }
+  CHECK(ui.app.project().name == song && ui.app.project().tracks[0].fm_bank.empty());
+  CHECK(ui.platform.files.count("banks/Dropped/A bank.syx") == 0);
   ui.platform.placement = "linux:10,20,800,600,1";
   ui.app.stop();
   CHECK(ui.app.setting("ui.window").empty());
@@ -7484,6 +7574,7 @@ int main(int argc, char** argv) {
       {"ui_pc_typing_names", test_ui_pc_typing_names},
       {"ui_pc_mouse_more", test_ui_pc_mouse_more},
       {"ui_pc_pick_clips", test_ui_pc_pick_clips},
+      {"ui_pc_drop_files", test_ui_pc_drop_files},
       {"window_placement_maths", test_window_placement_maths},
       {"ui_pointer_roll", test_ui_pointer_roll},
       {"ui_touch_roll", test_ui_touch_roll},

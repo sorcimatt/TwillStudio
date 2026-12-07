@@ -66,6 +66,7 @@ class InstrumentView {
   int find_row(const char* label);  // -1 if there's none
   // A computer's tooltip for the setting under the mouse: its name and value, then what it's for.
   std::vector<std::string> tooltip_at(int x, int y);
+  static int root_in_name(const std::string& path);  // "Pluck C3.wav": C3, as a MIDI note; -1 if none
 
   // The sample recorder.
   bool recorder_open() const { return recorder_open_; }

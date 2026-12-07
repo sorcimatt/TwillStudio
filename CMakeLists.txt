@@ -107,6 +107,7 @@ add_library(twill_core STATIC
   src/app/Pointer.cpp
   src/app/Recorder.cpp
   src/app/AppPointer.cpp
+  src/app/AppDrop.cpp
   src/app/PianoKeys.cpp
   src/app/Paper.cpp
   src/app/Splash.cpp

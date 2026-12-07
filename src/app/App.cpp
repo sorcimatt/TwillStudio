@@ -784,13 +784,17 @@ void App::open_pc_help() {
       {"MOUSE", ""},
       {"Click", "add a note; pick a clip"},
       {"Drag", "move it; its end: length"},
-      {"Shift + drag", "select an area"},
+      {"Shift + drag", "select notes; pick clips"},
       {"Double-click", "delete a note; open a clip"},
       {"Right-click", "delete a note; clip menu"},
       {"Wheel", "scroll up and down"},
       {"Shift + wheel", "scroll sideways"},
       {"Ctrl + wheel", "zoom: wider, narrower"},
       {"Alt + wheel", "rows taller, shorter"},
+      {"Middle-drag", "move the view about"},
+      {"Track edge drag", "all tracks taller, shorter"},
+      {"Rest the mouse", "what a setting is"},
+      {"Drop a file", "song, .syx bank, .wav sample"},
       {"KEYS", ""},
       {"Space", "play / stop"},
       {"Home", "back to the start"},
@@ -799,8 +803,9 @@ void App::open_pc_help() {
       {"Ctrl + Y", "redo"},
       {"Ctrl + C", "copy"},
       {"Ctrl + V", "paste at the cursor"},
+      {"Ctrl + X", "cut"},
       {"Ctrl + D", "duplicate"},
-      {"Ctrl + A", "select all notes"},
+      {"Ctrl + A", "select all notes or clips"},
       {"Delete", "delete"},
       {"Ctrl + plus or minus", "zoom: wider, narrower"},
       {"Ctrl + Up or Down", "rows taller, shorter"},
@@ -2147,6 +2152,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   // A computer keyboard's shortcuts, after the buttons (Ctrl held: the keys pressed no buttons).
   if (app_has_buttons)
     for (Command c : state.commands) command(c);
+  // Files dropped on a computer's window.
+  if (app_has_buttons && p_.computer())
+    for (const std::string& path : state.dropped) take_dropped(path);
   typed_.clear();
   erase_back_ = 0;
   // Typing a name on a computer: its letters are text, not buttons, while the editor is open.

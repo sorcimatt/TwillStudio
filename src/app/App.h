@@ -379,6 +379,10 @@ class App {
   // tooltip_at: a title line, then text to wrap). Hidden as soon as the mouse moves or is pressed.
   void update_hover(const std::vector<PointerEvent>& events, uint64_t now);
   void hide_tooltip();
+  // A file dropped on a computer's window (see AppDrop.cpp): a song opened, a DX7 bank or a sample
+  // onto the current track. Banks and samples from elsewhere are copied into the data folder first.
+  void take_dropped(const std::string& path);
+  std::string copy_into_data(const std::string& path, const char* folder, std::string& error);
   void draw_tooltip(Canvas& c);
   std::vector<std::string> tooltip_at(int x, int y);
   int hover_x_ = -1, hover_y_ = -1;
