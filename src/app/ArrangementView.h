@@ -23,6 +23,9 @@
 //   Ctrl + wheel       bars wider or narrower (about the pointer); Alt + wheel: tracks taller or
 //                      shorter (a computer's zoom: App::zoom, kept in settings.txt)
 //   a track header's lower edge, dragged (a computer's mouse): every track taller or shorter
+//   Shift + drag       (a computer's mouse) a box: the clips it touches are picked; dragging one of
+//                      them moves them all along their tracks; Delete, Ctrl + C, X and V act on all
+//                      of them (Ctrl + A picks every clip). Any other edit lets go of them.
 #pragma once
 #include <vector>
 
@@ -67,6 +70,9 @@ class ArrangementView {
   // track, or -1.
   int edge_at(int x, int y) const;
   bool sizing_rows() const { return drag_ == Drag::RowSize || edge_row_ >= 0; }
+  int picked_count() { return has_picked() ? int(picked_.size()) : 0; }
+  bool is_picked(int track, Tick start);
+  void select_all();  // Ctrl + A: every clip picked
 
  private:
   Tick bar_ticks() const;  // the song's bar, in ticks
@@ -106,7 +112,39 @@ class ArrangementView {
   int edge_bar_ = -1;
 
   // The pointer's drag: what it holds (the placement by its start, as it is now), and where from.
-  enum class Drag { None, Move, Resize, Scroll, RowSize } drag_ = Drag::None;
+  enum class Drag { None, Move, Resize, Scroll, RowSize, Box, MoveGroup } drag_ = Drag::None;
+  // The clips picked (a computer's Shift + drag), by track and start, as of the history's revision
+  // `picked_rev_`: an edit since (an undo, the d-pad, a song loaded) lets go of them.
+  struct Picked {
+    int track;
+    Tick start;
+  };
+  std::vector<Picked> picked_;
+  uint64_t picked_rev_ = 0;
+  bool has_picked();
+  bool picked_ink(int track, Tick start) const {  // drawn picked (no clearing while drawing)
+    if (picked_.empty() || app_.history().revision() != picked_rev_) return false;
+    for (const Picked& k : picked_)
+      if (k.track == track && k.start == start) return true;
+    return false;
+  }
+  void set_picked(std::vector<Picked> p);
+  void pick_in_box();             // Box: the clips the box touches
+  bool move_picked(int bars);     // MoveGroup: from where they were when the drag began
+  void delete_picked();
+  bool box_pending_ = false, group_grab_ = false;
+  int box_x0_ = 0, box_y0_ = 0, box_x1_ = 0, box_y1_ = 0;
+  std::vector<std::vector<Placement>> group_orig_;  // MoveGroup: every track's clips when it began
+  std::vector<Picked> group_from_;
+  // Ctrl + C on picked clips: each with its place relative to the first (tracks down, ticks along).
+  struct BoardClip {
+    int dtrack;
+    Tick dstart;
+    Clip clip;
+    Placement placement;
+  };
+  std::vector<BoardClip> group_board_;
+  bool group_board_newer_ = false;  // pasted in place of the app's one-clip clipboard
   int edge_row_ = -1, edge_h0_ = 0;  // RowSize: the visible row whose edge is held, and its height then
   bool grabbed_ = false, grabbed_end_ = false, pressed_empty_ = false, pointer_group_ = false;
   int drag_track_ = -1;

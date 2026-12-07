@@ -888,6 +888,7 @@ void App::command(Command c) {
       break;
     case Command::SelectAll:
       if (view_free && roll) roll_->select_all();
+      else if (view_free && arrange) arrangement_->select_all();
       break;
     case Command::Wider:
     case Command::Narrower:

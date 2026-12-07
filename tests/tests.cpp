@@ -5733,6 +5733,87 @@ void test_ui_pc_mouse_more() {
   again.stop();
 }
 
+// A computer's Shift + drag in the arrangement picks the clips a box touches; dragging one of them
+// moves them all (one undo step); Ctrl + C and V copy them as new clips, keeping where they are from
+// each other; Delete and Ctrl + X take them all; Ctrl + A picks every clip; a plain click lets go.
+void test_ui_pc_pick_clips() {
+  using twill::Command;
+  using twill::Tick;
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  auto cmd = [&](Command c) {
+    ui.platform.commands.push_back(c);
+    ui.step(0);
+  };
+  twill::ArrangementView& arr = ui.app.arrangement();
+  const Tick bar = ui.app.project().bar_ticks();
+  auto& tracks = ui.app.project().tracks;
+  auto mid = [](const twill::Rect& r) { return std::pair<int, int>{r.x + r.w / 2, r.y + r.h / 2}; };
+  auto pick_kick_and_snare = [&] {
+    const auto a = mid(arr.bar_rect(0, 2)), b = mid(arr.bar_rect(1, 3));
+    ui.drag(a.first, a.second, b.first, b.second, 8, false, true);
+  };
+  CHECK(tracks[0].arrangement.size() == 1 && tracks[1].arrangement.size() == 1);
+  const Tick kick0 = tracks[0].arrangement[0].start, snare0 = tracks[1].arrangement[0].start;
+  CHECK(kick0 == 0 && snare0 == 2 * bar);
+
+  // The box: the kick's and the snare's clips; nothing made, nothing moved.
+  pick_kick_and_snare();
+  CHECK(arr.picked_count() == 2 && arr.is_picked(0, kick0) && arr.is_picked(1, snare0));
+  CHECK(ui.app.message_text().rfind("2 clips picked", 0) == 0);
+  CHECK(tracks[0].arrangement.size() == 1 && tracks[0].arrangement[0].start == kick0);
+
+  // Dragging one of them two bars on: both move; one undo puts both back (and lets go of them).
+  const twill::Rect k4 = arr.bar_rect(0, 4);
+  ui.drag(k4.x + k4.w / 2, k4.y + k4.h / 2, k4.x + k4.w / 2 + 2 * k4.w, k4.y + k4.h / 2);
+  CHECK(tracks[0].arrangement[0].start == kick0 + 2 * bar && tracks[1].arrangement[0].start == snare0 + 2 * bar);
+  CHECK(arr.picked_count() == 2 && arr.is_picked(0, kick0 + 2 * bar));
+  cmd(Command::Undo);
+  CHECK(tracks[0].arrangement[0].start == kick0 && tracks[1].arrangement[0].start == snare0);
+  CHECK(arr.picked_count() == 0);
+
+  // Copied, and pasted at bar 11 (the cursor put there on the ruler): new clips, as far apart.
+  pick_kick_and_snare();
+  cmd(Command::Copy);
+  CHECK(ui.app.message_text() == "Copied 2 clips");
+  twill::PointerEvent sw;  // Shift + wheel: six bars along, so bar 11 is in sight
+  sw.type = twill::PointerEvent::Wheel;
+  sw.x = arr.bar_rect(0, 2).x;
+  sw.y = arr.bar_rect(0, 2).y;
+  sw.wheel_y = -3;
+  sw.shift = true;
+  ui.platform.pointer.push_back(sw);
+  ui.step(0);
+  CHECK(arr.scroll_bar() == 6);
+  const twill::Rect r11 = arr.bar_rect(0, 10);
+  ui.click(r11.x + r11.w / 2, arr.ruler_rect().y + arr.ruler_rect().h / 2);
+  CHECK(arr.cursor_bar() == 10 && ui.app.track() == 0);
+  cmd(Command::Paste);
+  CHECK(tracks[0].arrangement.size() == 2 && tracks[1].arrangement.size() == 2);
+  CHECK(tracks[0].arrangement[1].start == 10 * bar && tracks[1].arrangement[1].start == 12 * bar);
+  CHECK(tracks[0].arrangement[1].length == tracks[0].arrangement[0].length);
+  CHECK(tracks[0].arrangement[1].clip_id != tracks[0].arrangement[0].clip_id);  // a copy, not linked
+  CHECK(arr.picked_count() == 2 && arr.is_picked(0, 10 * bar));
+  // Delete (B) with the cursor on one of them: both go.
+  ui.tap(twill::kB);
+  CHECK(tracks[0].arrangement.size() == 1 && tracks[1].arrangement.size() == 1);
+  CHECK(ui.app.message_text().rfind("Deleted 2 clips", 0) == 0);
+
+  // Ctrl + X: both cut; Undo brings them back.
+  cmd(Command::Home);
+  pick_kick_and_snare();
+  cmd(Command::Cut);
+  CHECK(tracks[0].arrangement.empty() && tracks[1].arrangement.empty());
+  cmd(Command::Undo);
+  CHECK(tracks[0].arrangement.size() == 1 && tracks[1].arrangement.size() == 1);
+
+  // Ctrl + A: every clip; a plain click on a clip lets go of them.
+  cmd(Command::SelectAll);
+  CHECK(arr.picked_count() == int(tracks.size()));
+  ui.click(arr.bar_rect(0, 1));
+  CHECK(arr.picked_count() == 0);
+}
+
 // A name on a computer is typed: the editor asks for typing, letters go in at the cursor, Backspace
 // takes the one before, other characters are left out, Enter (A) keeps the name; closing the
 // editor stops the typing.
@@ -5798,6 +5879,10 @@ void test_ui_handheld_no_pc_rows() {
   ui.step(0);
   const twill::Rect h0 = ui.app.arrangement().header_rect(0);
   CHECK(ui.app.arrangement().edge_at(h0.x + 4, h0.bottom() - 1) == -1);
+  // Shift + drag over the bars picks nothing (it moves the clip, as it always has).
+  const twill::Rect k2 = ui.app.arrangement().bar_rect(0, 2), s3 = ui.app.arrangement().bar_rect(1, 3);
+  ui.drag(k2.x + k2.w / 2, k2.y + k2.h / 2, s3.x + s3.w / 2, s3.y + s3.h / 2, 8, false, true);
+  CHECK(ui.app.arrangement().picked_count() == 0);
   ui.drag(h0.x + 4, h0.bottom() - 1, h0.x + 4, h0.bottom() + h0.h);
   CHECK(ui.app.zoom(twill::Zoom::ArrangeTall) == 0 && ui.platform.cursor == twill::Platform::Cursor::Arrow);
   const std::string song = ui.app.project().name;
@@ -7398,6 +7483,7 @@ int main(int argc, char** argv) {
       {"ui_handheld_no_pc_rows", test_ui_handheld_no_pc_rows},
       {"ui_pc_typing_names", test_ui_pc_typing_names},
       {"ui_pc_mouse_more", test_ui_pc_mouse_more},
+      {"ui_pc_pick_clips", test_ui_pc_pick_clips},
       {"window_placement_maths", test_window_placement_maths},
       {"ui_pointer_roll", test_ui_pointer_roll},
       {"ui_touch_roll", test_ui_touch_roll},
