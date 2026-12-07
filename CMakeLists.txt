@@ -46,6 +46,13 @@ if(WIN32)
   add_compile_definitions(_USE_MATH_DEFINES)
 endif()
 
+# GCC: keep a memset made just before a constructor. Mutable's reverb and Plaits voices are built in
+# zeroed memory (they read some of their state before setting it, and have vtables, so they can't be
+# cleared afterwards); GCC otherwise counts that zeroing as dead and drops it.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-lifetime-dse>)
+endif()
+
 # Vendored macro-oscillator DSP (third_party/eurorack/README.md). TEST selects portable C over the
 # module's 32-bit ARM assembly and disables its flash-based user data.
 file(GLOB_RECURSE EURORACK_SOURCES CONFIGURE_DEPENDS
