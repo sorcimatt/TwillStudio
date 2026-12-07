@@ -16,12 +16,11 @@ struct Snap {
   Tick ticks;
   const char* name;
 };
-// Coarse to fine. Zooming steps through these.
-const Snap kSnaps[] = {{3840, "1 bar"}, {1920, "1/2"},  {960, "1/4"},   {640, "1/4 T"},
+// Coarse to fine. Zooming steps through these. The first is the song's bar (snap()).
+const Snap kSnaps[] = {{0, "1 bar"}, {1920, "1/2"},  {960, "1/4"},   {640, "1/4 T"},
                        {480, "1/8"},    {320, "1/8 T"}, {240, "1/16"},  {160, "1/16 T"},
                        {120, "1/32"},   {60, "1/64"}};
 constexpr int kNumSnaps = int(sizeof kSnaps / sizeof kSnaps[0]);
-constexpr Tick kBar = 4 * kTicksPerQuarter;
 constexpr Tick kSixteenth = kTicksPerQuarter / 4;
 
 // " +30 ticks" for whatever is left below a sixteenth, else nothing.
@@ -30,11 +29,12 @@ std::string tick_rest(Tick t) {
   return rest ? " +" + std::to_string(rest) + " ticks" : std::string();
 }
 
-// A position in a clip: bar.beat.sixteenth, all from 1, then any ticks off the sixteenth.
-std::string format_position(Tick t) {
+// A position in a clip: bar.beat.sixteenth, all from 1 (beats of the song's time signature; a
+// sixteenth within the beat), then any ticks off the sixteenth.
+std::string format_position(const Project& p, Tick t) {
+  const Tick bar = p.bar_ticks(), beat = p.beat_ticks();
   char b[32];
-  std::snprintf(b, sizeof b, "%d.%d.%d", int(t / kBar) + 1, int(t % kBar / kTicksPerQuarter) + 1,
-                int(t % kTicksPerQuarter / kSixteenth) + 1);
+  std::snprintf(b, sizeof b, "%d.%d.%d", int(t / bar) + 1, int(t % bar / beat) + 1, int(t % beat / kSixteenth) + 1);
   return b + tick_rest(t);
 }
 
@@ -60,7 +60,9 @@ bool contains(const std::vector<uint32_t>& v, uint32_t id) {
 
 }  // namespace
 
-Tick PianoRollView::snap() const { return kSnaps[snap_index_].ticks; }
+Tick PianoRollView::snap() const {
+  return kSnaps[snap_index_].ticks ? kSnaps[snap_index_].ticks : app_.project().bar_ticks();
+}
 
 PianoRollView::Layout PianoRollView::layout() const {
   const Rect c = app_.content_rect();
@@ -372,7 +374,7 @@ void PianoRollView::open_settings() {
                       [change_all](int, bool) { change_all([](Note& n) { n.glide = !n.glide; }); }});
     // Start and length: an eighth of the grid per step (off the grid), with R a whole grid step.
     const Tick s = snap(), clip_len = clip->length, fine = std::max<Tick>(1, s / 8);
-    fields.push_back({"Start", [first] { const Note* n = first(); return n ? format_position(n->start) : std::string("-"); },
+    fields.push_back({"Start", [&app, first] { const Note* n = first(); return n ? format_position(app.project(), n->start) : std::string("-"); },
                       [&app, cid, ids, change_all, s, fine, clip_len](int step, bool coarse) {
                         const Tick by = step * (coarse ? s : fine);
                         // Only if every selected note stays inside the clip.
@@ -458,17 +460,41 @@ void PianoRollView::open_clip_settings() {
   fields.push_back({"Loop length", [&app, cid] {
                       const Clip* c = app.project().find_clip(cid);
                       char b[24];
-                      std::snprintf(b, sizeof b, "%.2f bars", c ? double(c->length) / kBar : 0.0);
+                      std::snprintf(b, sizeof b, "%.2f bars", c ? double(c->length) / app.project().bar_ticks() : 0.0);
                       return std::string(b);
                     },
                     [&app, cid](int step, bool coarse) {
                       const Clip* c = app.project().find_clip(cid);
                       if (!c) return;
                       Clip copy = *c;
-                      const Tick unit = coarse ? kBar : kTicksPerQuarter;
+                      const Tick unit = coarse ? app.project().bar_ticks() : app.project().beat_ticks();
                       copy.length = std::max(unit, (copy.length + step * unit) / unit * unit);
                       app.history().change_clip(copy);
                     }});
+  // The loop made as long as the arrangement plays this clip where it was opened from: after
+  // shrinking a clip there, or to stop one repeating.
+  if (app.open_placement())
+    fields.push_back({"Fit loop",
+                      [&app, cid] {
+                        const Placement* pl = app.open_placement();
+                        const Clip* c = app.project().find_clip(cid);
+                        if (!pl || !c) return std::string("-");
+                        const Tick fit = pl->offset + pl->length;
+                        if (c->length == fit) return std::string("fits");
+                        char b[32];
+                        const Tick bar = app.project().bar_ticks();
+                        std::snprintf(b, sizeof b, "to %g bar%s", double(fit) / bar, fit == bar ? "" : "s");
+                        return std::string(b);
+                      },
+                      nullptr,
+                      [&app, cid] {
+                        const Placement* pl = app.open_placement();
+                        const Clip* c = app.project().find_clip(cid);
+                        if (!pl || !c || c->length == pl->offset + pl->length) return;
+                        Clip copy = *c;
+                        copy.length = pl->offset + pl->length;
+                        app.history().change_clip(copy);
+                      }});
   fields.push_back({"Grid", [this] { return std::string(kSnaps[snap_index_].name); },
                     [this](int step, bool) {
                       snap_index_ = std::max(0, std::min(kNumSnaps - 1, snap_index_ + step));
@@ -577,7 +603,7 @@ void PianoRollView::handle_input() {
     if (in.pressed(kA)) {
       Tick at = 0;
       for (const Placement& pl : app_.project().tracks[size_t(track)].arrangement) at = std::max(at, pl.start + pl.length);
-      h.add_clip(track, kBar, (at + kBar - 1) / kBar * kBar);
+      h.add_clip(track, app_.project().bar_ticks(), app_.project().round_up_to_bar(at));
       app_.message("New clip");
     }
     return;
@@ -806,13 +832,14 @@ void PianoRollView::draw(Canvas& c) {
   const int rbase = small.baseline_in(l.ruler.y, l.ruler.h);
   c.text(small, content.x + app_.u(8), rbase, kSnaps[snap_index_].name, th.text_secondary);
   const Tick right_tick = scroll_ + Tick(int64_t(l.grid.w) * s / l.cell_w) + s;
-  for (Tick t = scroll_ / kTicksPerQuarter * kTicksPerQuarter; t < right_tick; t += kTicksPerQuarter) {
+  const Tick bar = p.bar_ticks(), beat = p.beat_ticks();
+  for (Tick t = scroll_ / beat * beat; t < right_tick; t += beat) {
     int x = tick_x(l, t);
     if (x < l.ruler.x) continue;
-    if (t % kBar == 0) {
+    if (t % bar == 0) {
       c.vline(x, l.ruler.y + int(app_.u(6)), l.ruler.bottom(), th.grid_bar);
-      c.text(small, x + app_.u(4), rbase, std::to_string(t / kBar + 1).c_str(), th.text);
-    } else if (int64_t(kTicksPerQuarter) * l.cell_w / s >= int(app_.u(10))) {
+      c.text(small, x + app_.u(4), rbase, std::to_string(t / bar + 1).c_str(), th.text);
+    } else if (int64_t(beat) * l.cell_w / s >= int(app_.u(10))) {
       c.vline(x, l.ruler.bottom() - int(app_.u(4)), l.ruler.bottom(), th.grid_beat);
     }
   }
@@ -842,9 +869,9 @@ void PianoRollView::draw(Canvas& c) {
   // Grid lines: steps (if not too dense), beats, bars.
   if (l.cell_w >= int(app_.u(6)))
     for (Tick t = scroll_ / s * s; t < right_tick; t += s) c.vline(tick_x(l, t), l.grid.y, l.grid.bottom(), th.grid_step);
-  for (Tick t = scroll_ / kTicksPerQuarter * kTicksPerQuarter; t < right_tick; t += kTicksPerQuarter) {
+  for (Tick t = scroll_ / beat * beat; t < right_tick; t += beat) {
     int x = tick_x(l, t);
-    if (x >= l.grid.x) c.vline(x, l.grid.y, l.grid.bottom(), t % kBar == 0 ? th.grid_bar : th.grid_beat);
+    if (x >= l.grid.x) c.vline(x, l.grid.y, l.grid.bottom(), t % bar == 0 ? th.grid_bar : th.grid_beat);
   }
   // Past the end of the clip.
   const int end_x = tick_x(l, clip->length);
@@ -999,9 +1026,10 @@ void PianoRollView::draw_lane(Canvas& c, const Layout& l, const Clip& clip) {
   auto y_of = [&](float v) { return plot.bottom() - int((v - lo) / (hi - lo) * plot.h); };
   const Tick right_tick = scroll_ + Tick(int64_t(r.w) * s / l.cell_w) + s;
   // Beat lines, faintly.
-  for (Tick t = scroll_ / kTicksPerQuarter * kTicksPerQuarter; t < right_tick; t += kTicksPerQuarter) {
+  const Tick bar = app_.project().bar_ticks(), beat = app_.project().beat_ticks();
+  for (Tick t = scroll_ / beat * beat; t < right_tick; t += beat) {
     int x = tick_x(l, t);
-    if (x >= r.x) c.vline(x, r.y + 1, r.bottom(), t % (4 * kTicksPerQuarter) == 0 ? th.grid_beat : th.grid_step);
+    if (x >= r.x) c.vline(x, r.y + 1, r.bottom(), t % bar == 0 ? th.grid_beat : th.grid_step);
   }
   if (lane_ == 0) {
     // A bar per note, as tall as its velocity.
@@ -1212,7 +1240,7 @@ void PianoRollView::pointer(const Gesture& g) {
         const int track = app_.track();
         Tick at = 0;
         for (const Placement& pl : app_.project().tracks[size_t(track)].arrangement) at = std::max(at, pl.start + pl.length);
-        h.add_clip(track, kBar, (at + kBar - 1) / kBar * kBar);
+        h.add_clip(track, app_.project().bar_ticks(), app_.project().round_up_to_bar(at));
         app_.message("New clip");
         return;
       }

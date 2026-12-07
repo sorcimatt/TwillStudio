@@ -1,9 +1,14 @@
 // Drawing benchmark: times the canvas primitives and full app frames without a display, so it can
 // run over SSH on a device. Usage: twill_bench [width height scale]
 #include <algorithm>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 #include "app/App.h"
@@ -16,6 +21,25 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// TWILL_RT=1: real-time scheduling for the rendering thread and the helpers, as the app has on a
+// handheld (needs root, as the handhelds run apps).
+void real_time() {
+#ifdef __linux__
+  sched_param sp{};
+  sp.sched_priority = 70;
+  pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+#endif
+}
+void helper_priority(bool on) {  // as the app's: just below the rendering thread
+#ifdef __linux__
+  sched_param sp{};
+  sp.sched_priority = on ? 69 : 0;
+  pthread_setschedparam(pthread_self(), on ? SCHED_FIFO : SCHED_OTHER, &sp);
+#else
+  (void)on;
+#endif
+}
 
 template <typename F>
 void time(const char* what, int reps, F&& f) {
@@ -154,5 +178,61 @@ int main(int argc, char** argv) {
       std::printf("  most voices at once: %d\n", maxv);
     }
   }
+  // The comparison for engine changes (multicore): the demo song with its sends ("demo"), and with a
+  // second Chords and Pad ("heavy": 8 tracks, a handheld's most), with a handheld's 32 voices, in
+  // 256-frame blocks (the Brick Pro's) and 1024 (KNULLI on the original Brick), 10 s each.
+  // Percentages are of the block's time; the worst block is what decides a dropout.
+  // TWILL_THREADS: helper threads rendering voices (multicore), 0 by default.
+  const int threads = std::getenv("TWILL_THREADS") ? std::atoi(std::getenv("TWILL_THREADS")) : 0;
+  const bool rt = std::getenv("TWILL_RT") != nullptr;
+  if (rt) real_time();
+  std::printf("compare: %d helper threads%s\n", threads, rt ? ", real-time" : "");
+  for (int doubled = 0; doubled < 2; ++doubled)
+    for (int block : {256, 1024}) {
+      twill::Project song = app.project();
+      for (size_t t = 0; t < song.tracks.size(); ++t) {
+        song.tracks[t].send_reverb = t % 2 ? 0.3f : 0.0f;
+        song.tracks[t].send_delay = t % 3 == 0 ? 0.2f : 0.0f;
+        song.tracks[t].send_chorus = t == 4 ? 0.3f : 0.0f;
+      }
+      if (doubled) {
+        // A second Chords and Pad (the polyphonic ones): 8 tracks, a handheld's most.
+        const size_t n = song.tracks.size();
+        for (size_t t = 0; t < n; ++t)
+          if (song.tracks[t].name == "Chords" || song.tracks[t].name == "Pad") song.tracks.push_back(song.tracks[t]);
+      }
+      song.loop = true;
+      twill::Engine engine(32);  // a handheld's voices
+      engine.start_workers(threads, rt ? helper_priority : nullptr);
+      engine.submit(twill::build_snapshot(song, platform.max_tracks(), 1));
+      engine.play();
+      std::vector<float> buf(size_t(2 * block));
+      const int blocks = 10 * 48000 / block;
+      std::vector<double> times;
+      int maxv = 0;
+      // Paced as a sound device would: each block starts when it's due, not at once after the last
+      // (real-time threads busy all the time would be throttled, which a real callback isn't).
+      const auto start = Clock::now();
+      const auto period = std::chrono::microseconds(1000000LL * block / 48000);
+      for (int b = 0; b < blocks; ++b) {
+        std::this_thread::sleep_until(start + period * b);
+        auto t0 = Clock::now();
+        engine.render(buf.data(), block);
+        times.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
+        maxv = std::max(maxv, engine.active_voices());
+      }
+      const double budget = 1e6 * block / 48000;
+      double total = 0;
+      for (double t : times) total += t;
+      const int worst_at = int(std::max_element(times.begin(), times.end()) - times.begin());
+      std::vector<double> later(times.begin() + 1, times.end());  // all but the first block
+      std::sort(times.begin(), times.end());
+      std::sort(later.begin(), later.end());
+      std::printf("compare: %-7s %4d frames, %2zu tracks, %2d voices: average %5.1f%%, 99th %5.1f%%, worst %5.1f%% "
+                  "(block %d), worst after the first %5.1f%%\n",
+                  doubled ? "heavy" : "demo", block, song.tracks.size(), maxv, 100 * total / blocks / budget,
+                  100 * times[times.size() * 99 / 100] / budget, 100 * times.back() / budget, worst_at,
+                  100 * later.back() / budget);
+    }
   return 0;
 }

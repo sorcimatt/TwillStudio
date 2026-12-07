@@ -35,7 +35,7 @@ class ArrangementView {
   void tick();  // per frame: playhead
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
-  Tick cursor_song_position() const { return std::max(0, cursor_bar_) * kBar; }
+  Tick cursor_song_position() const;
   void copy();   // the clip under the cursor
   void paste();  // an independent copy at the cursor, on any track (Y makes a linked one)
   void open_main_menu();  // see App::kMainMenuTitle; call App::open_main_menu()
@@ -54,7 +54,7 @@ class ArrangementView {
   int bars_per_cell() const { return bars_per_cell_; }
 
  private:
-  static constexpr Tick kBar = 4 * kTicksPerQuarter;
+  Tick bar_ticks() const;  // the song's bar, in ticks
   struct Layout {
     Rect ruler, headers, grid;
     int row_h, bar_w;  // pixels
@@ -63,7 +63,8 @@ class ArrangementView {
   int bar_x(const Layout& l, double bar) const;
   // The placement covering the cursor's bar on the cursor's track, or -1.
   int placement_at(int track, int bar) const;
-  void clamp_scroll(const Layout& l);
+  void clamp_scroll(const Layout& l);  // the cursor in view, and edge_bar_ if it's set
+  void drag_to(const Layout& l, int x);  // the pointer's Move or Resize, to x
   void follow_cursor();  // the roll opens the clip under the cursor
   bool duplicate(int track, int pi);  // Y: a linked copy after the clip; false if there's no room
   void remove(int track, int pi);
@@ -79,13 +80,25 @@ class ArrangementView {
   int scroll_bar_ = 0, top_track_ = 0;
   int bars_per_cell_ = 1;
   bool a_used_ = false, b_used_ = false;
+  // While A is held on a clip: its clip, loop and length when the hold began. Every change works out
+  // the loop afresh from these, with Y held (repeat) or not (extend), so Y previews either way
+  // until A is let go.
+  uint32_t a_clip_ = 0;
+  Tick a_loop_ = 0, a_length_ = 0, a_offset_ = 0;
   int last_playhead_x_ = -1;
+  // While A or B moves a clip's end or the whole clip: the bar of its edge that's moving, kept in
+  // view (ahead of the cursor, which stays on the clip's first bar). -1 otherwise.
+  int edge_bar_ = -1;
 
   // The pointer's drag: what it holds (the placement by its start, as it is now), and where from.
   enum class Drag { None, Move, Resize, Scroll } drag_ = Drag::None;
   bool grabbed_ = false, grabbed_end_ = false, pressed_empty_ = false, pointer_group_ = false;
   int drag_track_ = -1;
   Tick drag_start_ = 0, orig_start_ = 0, orig_length_ = 0;
+  // Where the drag began (x, and the view's first bar), where it is now, and when the view last
+  // scrolled itself because it was held at an edge.
+  int drag_x0_ = 0, drag_scroll0_ = 0, drag_x_ = 0;
+  uint64_t edge_scroll_us_ = 0;
   float scroll_tracks_ = 0, scroll_bars_ = 0, pinch_ = 0;
 };
 

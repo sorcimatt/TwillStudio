@@ -215,8 +215,9 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
             const float d_ms = 12 + depth * 0.5f * (1 + sweep[ch * 2 + tap]);
             float rp = float(chorus_pos_) - d_ms * (kRate / 1000);
             if (rp < 0) rp += kChorusFrames;
-            const int i0 = int(rp);
+            int i0 = int(rp);
             const float f = rp - float(i0);
+            if (i0 >= kChorusFrames) i0 -= kChorusFrames;  // rounded up to the ring's end (see the delay)
             const int i1 = i0 + 1 == kChorusFrames ? 0 : i0 + 1;
             wet += chorus_buf_[size_t(2 * i0 + ch)] * (1 - f) + chorus_buf_[size_t(2 * i1 + ch)] * f;
           }
@@ -251,10 +252,13 @@ void Effects::process(const MixSettings& m, float tempo, const float* chorus_in,
       constexpr float kCentre = 0.70710678f;
       for (int i = 0; i < n; ++i) {
         delay_time_ += (target - delay_time_) * 0.0005f;
-        float rp = float(delay_pos_) - delay_time_;
+        // In double: as a float, a position just short of the ring's end can round up to the end
+        // itself, and the read then goes past the ring.
+        double rp = double(delay_pos_) - double(delay_time_);
         if (rp < 0) rp += kDelayFrames;
-        const int i0 = int(rp);
-        const float f = rp - float(i0);
+        int i0 = int(rp);
+        const float f = float(rp - double(i0));
+        if (i0 >= kDelayFrames) i0 -= kDelayFrames;
         const int i1 = i0 + 1 == kDelayFrames ? 0 : i0 + 1;
         float tap[3];  // centre, left, right
         for (int ch = 0; ch < 3; ++ch) tap[ch] = delay_buf_[size_t(3 * i0 + ch)] * (1 - f) + delay_buf_[size_t(3 * i1 + ch)] * f;

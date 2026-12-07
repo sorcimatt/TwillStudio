@@ -92,6 +92,17 @@ class App {
   void set_safe_audio(bool on);
   std::string audio_buffer_text() const;  // "Low, 11 ms"
   std::string fresh_song_name();  // one no saved project has
+  // A battery readout in the top bar ("73%"), for a handheld. Off until the user turns it on; the
+  // menu has the row only where the platform reports a battery. It asks the platform every 5 s.
+  bool battery_shown() const { return battery_shown_; }
+  void set_battery_shown(bool on);
+  // What the top bar shows for the battery now; empty when it's off, or there's no reading.
+  std::string battery_text() const { return battery_shown_ ? battery_label(battery_) : std::string(); }
+  static std::string battery_label(const PowerInfo& info);  // "73%"; "" if no reading
+  static constexpr int kBatteryLow = 15;                    // at or below this, and not charging, it's a warning
+  // How often the platform is asked: the charge itself moves in minutes, but a charger plugged in
+  // or out should show within a few seconds.
+  static constexpr uint64_t kBatteryPollUs = 5000000;
   // Track names: a list of parts to step through ("Drums", "Bass", "Lead"...), and the editor for
   // a name of one's own. Both are undoable.
   static const std::vector<std::string>& role_names();
@@ -223,6 +234,8 @@ class App {
   void add_midi_fields(std::vector<InspectorField>& fields);
   // The Output boost setting, in the menu's settings and the mixer's effects panel.
   void add_output_boost_field(std::vector<InspectorField>& fields);
+  // The Battery setting, where the platform has a battery.
+  void add_battery_field(std::vector<InspectorField>& fields);
   void open_about();  // version, commit and build date
   // A screenshot on request, for a handheld whose screen can't be read from outside: when the file
   // kScreenshotRequest appears in the data folder, the frame on screen is saved as
@@ -373,6 +386,10 @@ class App {
   bool quick_start_seen_ = false;     // settings.txt "quickstart=seen"
   bool quick_start_pending_ = false;  // open it on the next frame (after layout)
   int boost_db_ = 0;
+  bool battery_shown_ = false;
+  PowerInfo battery_;               // the platform's last answer
+  uint64_t battery_poll_us_ = ~0ull;  // when it was asked; never, to start
+  void poll_battery(uint64_t now);  // asks, and redraws the top bar if the readout changed
   uint32_t names_made_ = 0;
   void save_settings();
   // Recording from MIDI into the open clip (Select + X arms it).

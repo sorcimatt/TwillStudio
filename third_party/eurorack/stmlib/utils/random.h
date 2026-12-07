@@ -55,7 +55,7 @@ class Random {
   }
 
  private:
-  static uint32_t rng_state_;
+  static thread_local uint32_t rng_state_;  // Twill Studio: one per thread (was one for all)
 
   DISALLOW_COPY_AND_ASSIGN(Random);
 };

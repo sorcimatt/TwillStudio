@@ -60,6 +60,10 @@ bool App::start() {
   validate_open_clips();
 
   engine_ = std::make_unique<Engine>(p_.max_voices(), p_.max_synth_voices());
+  if (const int helpers = p_.audio_helper_threads(); helpers > 0) {
+    engine_->start_workers(helpers, p_.audio_helper_priority(), p_.audio_real_time());
+    p_.log("voices render on %d threads", engine_->workers() + 1);
+  }
   engine_->set_output_boost_db(float(boost_db_));
   arrangement_ = std::make_unique<ArrangementView>(*this);
   roll_ = std::make_unique<PianoRollView>(*this);
@@ -709,7 +713,7 @@ void App::open_controls() {
     // Where Menu is for quitting and sleeping (sndstation), the settings are on Select + X alone.
     if (p_.menu_quits() && label == "Sel + X, or Menu") label = "Sel + X";
     if (p_.menu_quits() && label == "Menu + Start") label = "Menu", value = "quit, sleep";
-    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel + Start";
+    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";  // both quit
     if (!value.empty()) label = key_name(label);  // on a keyboard: the keys
     InspectorField field{label, [value] { return value; }, nullptr};
     field.heading = value.empty();
@@ -831,6 +835,14 @@ void App::add_output_boost_field(std::vector<InspectorField>& fields) {
                     [this](int step, bool) { set_output_boost_db(boost_db_ + 3 * step); }});
 }
 
+void App::add_battery_field(std::vector<InspectorField>& fields) {
+  // Only where the system has a battery to read: the readout is the charge, in the top bar. Once
+  // it's on, the row stays, so it can be turned off even if the battery can't be read just now.
+  if (!battery_shown_ && !p_.power_info().present) return;
+  fields.push_back({"Battery", [this] { return std::string(battery_shown_ ? "Percent" : "Off"); },
+                    [this](int, bool) { set_battery_shown(!battery_shown_); }});
+}
+
 void App::add_midi_fields(std::vector<InspectorField>& fields) {
   // While on and playing, notes from a MIDI keyboard are recorded into the open clip ("Rec" on top).
   fields.push_back({"Record from MIDI", [this] { return std::string(recording_ ? "On" : "Off"); },
@@ -946,7 +958,7 @@ void App::new_project() {
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
-  const Tick end = std::max<Tick>(4 * kTicksPerQuarter, project_.song_end());
+  const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
   Project p = song;
   p.loop = false;
   // Its presets loaded first: the render doesn't wait for the background.
@@ -1323,6 +1335,7 @@ void App::load_settings() {
     if (line == "theme=light") theme_ = Theme::light();
     if (line == "names=auto") auto_names_ = true;
     if (line == "names=untitled") auto_names_ = false;
+    if (line == "battery=on") battery_shown_ = true;
     if (line == "audio=safe") audio_pref_ = 1;
     if (line == "audio=low") audio_pref_ = 0;
     if (line == "quickstart=seen") quick_start_seen_ = true;
@@ -1338,6 +1351,7 @@ void App::save_settings() {
                            "names=" + (auto_names_ ? "auto" : "untitled") + "\n" +
                            (audio_pref_ < 0 ? "" : audio_pref_ ? "audio=safe\n" : "audio=low\n") +
                            (boost_db_ ? "boost=" + std::to_string(boost_db_) + "\n" : std::string()) +
+                           (battery_shown_ ? "battery=on\n" : "") +
                            (quick_start_seen_ ? "quickstart=seen\n" : "");
   std::string more;
   for (const auto& kv : settings_more_) more += kv.first + "=" + kv.second + "\n";
@@ -1370,6 +1384,34 @@ void App::set_output_boost_db(int db) {
   boost_db_ = std::max(0, std::min(12, db / 3 * 3));
   engine_->set_output_boost_db(float(boost_db_));
   save_settings();
+}
+
+void App::set_battery_shown(bool on) {
+  if (on == battery_shown_) return;
+  battery_shown_ = on;
+  battery_ = PowerInfo{};
+  battery_poll_us_ = ~0ull;
+  if (on) poll_battery(p_.micros());
+  invalidate(top_bar_);
+  save_settings();
+}
+
+std::string App::battery_label(const PowerInfo& info) {
+  if (!info.present || info.percent < 0 || info.percent > 100) return std::string();
+  return std::to_string(info.percent) + "%";
+}
+
+// The charge moves slowly, but a charger plugged in or out should show soon: asking every few
+// seconds is cheap (a few reads of the kernel's files), and the top bar is redrawn only when what
+// it shows has changed.
+void App::poll_battery(uint64_t now) {
+  if (!battery_shown_) return;
+  if (battery_poll_us_ != ~0ull && now - battery_poll_us_ < kBatteryPollUs) return;
+  battery_poll_us_ = now;
+  const PowerInfo next = p_.power_info();
+  if (next == battery_) return;
+  battery_ = next;
+  invalidate(top_bar_);
 }
 
 void App::set_auto_names(bool on) {
@@ -1648,9 +1690,8 @@ void App::play_from(Tick position) {
     project_.loop_start = pl->start;
     project_.loop_end = pl->start + pl->length;
   } else {
-    const Tick bar = 4 * kTicksPerQuarter;
     project_.loop_start = 0;
-    project_.loop_end = std::max(bar, (project_.song_end() + bar - 1) / bar * bar);
+    project_.loop_end = std::max(project_.bar_ticks(), project_.round_up_to_bar(project_.song_end()));
   }
   project_.loop = true;
   if (position < project_.loop_start || position >= project_.loop_end) position = project_.loop_start;
@@ -1808,6 +1849,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   if (input_.pressed(~0u) || input_.released(~0u)) invalidate(hint_bar_);  // hints follow held buttons
   if (engine_->playing()) invalidate(top_bar_);  // the position readout
+  poll_battery(now);
   // Out of voices: say so for a moment, rather than notes just dropping out.
   const uint32_t stolen = engine_->voices_stolen();
   if (stolen != voices_stolen_seen_) {
@@ -2030,6 +2072,34 @@ void App::draw(Canvas& c) {
   c.reset_clip();
 }
 
+namespace {
+using View = App::View;
+constexpr View kTabViews[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer};
+const char* tab_name(View v) {
+  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : "MIX";
+}
+
+// A lightning bolt filling `w` x `h` pixels from (x, y), antialiased: the fonts are ASCII only.
+void draw_bolt(Canvas& c, int x, int y, int w, int h, Color colour) {
+  constexpr float px[] = {0.45f, 0.00f, 0.40f, 0.20f, 1.00f, 0.60f, 0.90f};
+  constexpr float py[] = {0.00f, 0.58f, 0.58f, 1.00f, 0.40f, 0.40f, 0.00f};
+  constexpr int n = 7, s = 4;  // s x s samples a pixel
+  for (int j = 0; j < h; ++j)
+    for (int i = 0; i < w; ++i) {
+      int hits = 0;
+      for (int sy = 0; sy < s; ++sy)
+        for (int sx = 0; sx < s; ++sx) {
+          const float u = (i + (sx + 0.5f) / s) / w, v = (j + (sy + 0.5f) / s) / h;
+          bool in = false;
+          for (int k = 0, m = n - 1; k < n; m = k++)
+            if ((py[k] > v) != (py[m] > v) && u < (px[m] - px[k]) * (v - py[k]) / (py[m] - py[k]) + px[k]) in = !in;
+          hits += in;
+        }
+      if (hits) c.fill(Rect{x + i, y + j, 1, 1}, colour.with_alpha(uint8_t(hits * 255 / (s * s))));
+    }
+}
+}  // namespace
+
 void App::draw_top_bar(Canvas& c) {
   const Rect& r = top_bar_;
   c.fill(r, theme_.header);
@@ -2043,8 +2113,8 @@ void App::draw_top_bar(Canvas& c) {
   // playing, a square when stopped; while notes are cut off for want of voices, "VOICES FULL".
   char pos_text[16], tempo_text[32];
   const Tick pos = engine_->position();
-  const Tick bar = 4 * kTicksPerQuarter;
-  std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / kTicksPerQuarter + 1);
+  const Tick bar = project_.bar_ticks();
+  std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / project_.beat_ticks() + 1);
   if (tempo_override_ > 0)  // following a MIDI clock: the master's tempo
     std::snprintf(tempo_text, sizeof tempo_text, "EXT %.1f BPM", clock_in_.bpm());
   else
@@ -2070,8 +2140,37 @@ void App::draw_top_bar(Canvas& c) {
   }
   // The transport, for the pointer: from the triangle (or VOICES FULL) to the tempo.
   transport_rect_ = Rect{int(x_right - u(4)), r.y, r.right() - int(x_right - u(4)), r.h};
+  // The battery, if the user asked for it: just left of the transport. It gives way to the tabs on
+  // a narrow screen (and the track name gives way to it), and to REC while recording, which matters
+  // more then and would otherwise leave no room for the track name at 640 x 480. It stands closer
+  // to its neighbours than the rest of the bar, which on a 640 x 480 screen leaves a short track
+  // name whole.
+  float name_gap = gap;  // between the track name and what's right of it
+  const std::string battery = recording_ || sampling_ ? std::string() : battery_text();
+  if (!battery.empty()) {
+    float tabs_end = r.x + u(6);
+    for (View v : kTabViews) tabs_end += fb.measure(tab_name(v)) + u(16);
+    // The L2 and R2 keycaps either side of the tabs.
+    const Font& kf = Font::get(FontFace::CondensedBold, u(kHintText));
+    for (const char* button : {"L2", "R2"}) tabs_end += keycap_width(kf, caps(key_name(button)).c_str(), u(1)) + u(4);
+    // While charging, a bolt just before the figure.
+    const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
+    const float bolt = battery_.charging ? bolt_w + u(2) : 0;
+    const float w = bolt + fb.measure(battery.c_str());
+    const float beside = u(8);
+    if (x_right - beside - w > tabs_end + gap) {
+      x_right -= beside + w;
+      name_gap = beside;
+      const bool low = !battery_.charging && battery_.percent <= kBatteryLow;
+      // Quiet grey as a rule; the ink (with its bolt) while charging; orange when it's nearly flat.
+      const Color ink = low ? theme_.warning : battery_.charging ? theme_.text : theme_.text_secondary;
+      if (battery_.charging) draw_bolt(c, int(x_right), base - bolt_h, bolt_w, bolt_h, ink);
+      c.text(fb, x_right + bolt, base, battery.c_str(), ink);
+    }
+  }
   if (recording_ || sampling_) {
     x_right -= gap + fb.measure("REC");
+    name_gap = gap;
     c.text(fb, x_right, base, "REC", theme_.cursor);
     const int d = int(u(8));
     x_right -= u(4) + d;
@@ -2088,8 +2187,8 @@ void App::draw_top_bar(Canvas& c) {
     x += draw_keycap(c, kf, int(x), cap_y, cap_h, k.c_str(), theme_.text_secondary, theme_.header, false, u(1)) + u(3);
   };
   view_key("L2");
-  for (View v : {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer}) {
-    const char* name = v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : "MIX";
+  for (View v : kTabViews) {
+    const char* name = tab_name(v);
     const float w = fb.measure(name) + u(14);
     tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
     if (v == view_) {
@@ -2111,14 +2210,14 @@ void App::draw_top_bar(Canvas& c) {
     // The name, shortened if it would run into the transport; with no room for a few letters
     // (a square screen), no swatch or name at all.
     std::string name = caps(t.name);
-    const float room = x_right - gap - (x + d + u(6));
+    const float room = x_right - name_gap - (x + d + u(6));
     if (room < fb.measure("KIC")) return;
     c.fill(Rect{int(x), mid - d / 2, d, d}, track_colour(track_));
     while (name.size() > 1 && fb.measure(name.c_str()) > room) name.pop_back();
     x = c.text(fb, x + d + u(6), base, name.c_str(), theme_.text);
     const std::string engine = caps(sound_summary(t));
     const float sp = u(kCapsSpacing);
-    if (x + u(8) + fs.measure(engine.c_str(), sp) < x_right - gap)
+    if (x + u(8) + fs.measure(engine.c_str(), sp) < x_right - name_gap)
       c.text(fs, x + u(8), base, engine.c_str(), theme_.text_secondary, sp);
   }
 }

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,19 @@ int main(int argc, char** argv) {
   }
   const std::string out = argv[1];
   Driver d;  // the demo song: drums (a kit) on track 1, bass on track 2
+  // TWILL_TIME_SIG=7/8 (say): the same screens in that time signature, for checking bars.
+  if (const char* ts = std::getenv("TWILL_TIME_SIG")) {
+    int num = 4, den = 4;
+    if (std::sscanf(ts, "%d/%d", &num, &den) == 2) d.app.history().set_time_signature(num, den);
+    // And the main menu with Time signature selected (its hint bar).
+    d.tap(kMenu);
+    for (int i = 0; i < 40 && d.app.inspector_selection() >= 0 &&
+                    d.app.inspector_fields()[size_t(d.app.inspector_selection())].label != "Time signature";
+         ++i)
+      d.tap(kDown);
+    d.shot(out + "/menu.png");
+    d.tap(kMenu);
+  }
   bool ok = d.shot(out + "/arrange.png");
   d.tap(kRight, kSelect);
   ok = d.shot(out + "/roll.png") && ok;

@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <pthread.h>
+#include <sched.h>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -153,12 +155,29 @@ std::unique_ptr<MidiPort> SndstationPlatform::make_midi() {
   return m;
 }
 
+namespace {
+// The audio thread's real-time priority, as the unit's settings give it (0: not real-time): the
+// helpers rendering voices run one below it.
+std::atomic<int> g_audio_priority{0};
+}  // namespace
+
+Platform::HelperPriority SndstationPlatform::audio_helper_priority() const {
+  return [](bool real_time) {
+    const int below = g_audio_priority.load() - 1;
+    sched_param sp{};
+    sp.sched_priority = real_time && below > 0 ? below : 0;
+    pthread_setschedparam(pthread_self(), sp.sched_priority > 0 ? SCHED_FIFO : SCHED_OTHER, &sp);
+  };
+}
+
 // The engine runs at one rate, so the stream is opened at it; the buffer size is the unit's.
 bool SndstationPlatform::audio_open(int rate, int, AudioCallback cb, void* user) {
   sndstation::AudioOut::Settings set = sndstation::AudioOut::loadSettings();
   if (set.rate != rate) log("audio: the unit's rate is %d (0: the device's own); asking for %d", set.rate, rate);
   set.rate = rate;
   sndstation::rt::applySettings(set.realtimePriority, set.cpu);
+  g_audio_priority.store(set.realtimePriority);
+  audio_real_time_.store(set.realtimePriority > 0);  // the helpers follow
   cb_ = cb;
   cb_user_ = user;
   if (!out_.open(set, &SndstationPlatform::render, &SndstationPlatform::rate_moved, this) || !out_.deviceOpen()) {

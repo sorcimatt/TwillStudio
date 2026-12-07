@@ -1,6 +1,7 @@
 #include "platform/sdl2/Sdl2Platform.h"
 
 #include "platform/sdl2/AlsaCapture.h"
+#include "platform/sdl2/PowerSupply.h"
 #include "platform/sdl2/SystemMidi.h"
 
 #include <cmath>
@@ -604,6 +605,13 @@ bool Sdl2Platform::audio_open(int rate, int block, AudioCallback cb, void* user)
   want.samples = Uint16(block);
   want.callback = &Sdl2Platform::sdl_audio_callback;
   want.userdata = this;
+  // A new device has a new audio thread: it asks for real-time again (see sdl_audio_callback), and
+  // until it has, the helpers rendering voices aren't real-time either.
+#ifdef __linux__
+  audio_rt_tried_ = audio_rt_ = false;
+  audio_late_run_ = audio_ok_run_ = 0;
+#endif
+  audio_real_time_.store(false, std::memory_order_relaxed);
   audio_dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, allow);
   if (!audio_dev_) {
     log("SDL_OpenAudioDevice failed: %s", SDL_GetError());
@@ -621,6 +629,7 @@ bool Sdl2Platform::audio_open(int rate, int block, AudioCallback cb, void* user)
 void Sdl2Platform::audio_close() {
   if (audio_dev_) SDL_CloseAudioDevice(audio_dev_);
   audio_dev_ = 0;
+  audio_real_time_.store(false, std::memory_order_relaxed);  // no audio thread: the helpers needn't be
   compressor_.restore();
 }
 
@@ -748,7 +757,7 @@ std::vector<std::string> Sdl2Platform::capture_devices() {
 
 #ifdef __linux__
 namespace {
-bool set_real_time(bool on);
+bool set_real_time(bool on, int priority = 70);
 }
 #endif
 
@@ -1001,13 +1010,36 @@ void Sdl2Platform::capture_close() {
 
 #ifdef __linux__
 namespace {
-bool set_real_time(bool on) {
+bool set_real_time(bool on, int priority) {
   sched_param sp{};
-  sp.sched_priority = on ? 70 : 0;
+  sp.sched_priority = on ? priority : 0;
   return pthread_setschedparam(pthread_self(), on ? SCHED_FIFO : SCHED_OTHER, &sp) == 0;
 }
 }  // namespace
 #endif
+
+// Handhelds: a helper thread for each core but the audio thread's, up to three (the engine shares
+// each grid block's voices between them). TWILL_THREADS sets how many (0: none). Not on desktops,
+// which have time to spare, nor in the browser (no threads).
+int Sdl2Platform::audio_helper_threads() const {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  if (const char* v = std::getenv("TWILL_THREADS")) return std::max(0, std::min(7, std::atoi(v)));
+  if (!handheld_) return 0;
+  const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  return int(std::max(0L, std::min(3L, cores - 1)));
+#else
+  return 0;
+#endif
+}
+
+Platform::HelperPriority Sdl2Platform::audio_helper_priority() const {
+#ifdef __linux__
+  // Just below the audio thread (70), so it always gets its core back from a helper.
+  return [](bool real_time) { set_real_time(real_time, 69); };
+#else
+  return nullptr;
+#endif
+}
 
 void Sdl2Platform::sdl_audio_callback(void* user, Uint8* stream, int len) {
   Sdl2Platform* self = static_cast<Sdl2Platform*>(user);
@@ -1018,6 +1050,7 @@ void Sdl2Platform::sdl_audio_callback(void* user, Uint8* stream, int len) {
   if (self->handheld_ && !self->audio_rt_tried_) {
     self->audio_rt_tried_ = true;
     self->audio_rt_ = set_real_time(true);
+    self->audio_real_time_.store(self->audio_rt_, std::memory_order_relaxed);
   }
   const uint64_t start = self->micros();
 #endif
@@ -1037,8 +1070,10 @@ void Sdl2Platform::sdl_audio_callback(void* user, Uint8* stream, int len) {
     if (self->audio_rt_ && self->audio_late_run_ > 2 * rate) {
       set_real_time(false);
       self->audio_rt_ = false;
+      self->audio_real_time_.store(false, std::memory_order_relaxed);
     } else if (!self->audio_rt_ && self->audio_ok_run_ > 2 * rate) {
       self->audio_rt_ = set_real_time(true);
+      self->audio_real_time_.store(self->audio_rt_, std::memory_order_relaxed);
       self->audio_ok_run_ = 0;
     }
   }
@@ -1153,6 +1188,28 @@ void Sdl2Platform::keep_awake(bool on) {
     }
     start = end + 1;
   }
+}
+
+// The battery: TWILL_BATTERY if set (to try the readout on a desktop); on Linux, the kernel's power
+// supplies, which handhelds report even where SDL can't tell, with the percentage KNULLI calibrates
+// where it does; otherwise SDL's own answer (a laptop on macOS or Windows).
+PowerInfo Sdl2Platform::power_info() {
+  bool forced = false;
+  const PowerInfo hook = parse_battery_hook(SDL_getenv("TWILL_BATTERY"), forced);
+  if (forced) return hook;
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  const PowerInfo sys = read_power_supply("/sys/class/power_supply", "/tmp/battery.percent");
+  if (sys.present) return sys;
+#endif
+  int percent = -1;
+  const SDL_PowerState state = SDL_GetPowerInfo(nullptr, &percent);
+  PowerInfo info;
+  if (state != SDL_POWERSTATE_ON_BATTERY && state != SDL_POWERSTATE_CHARGING && state != SDL_POWERSTATE_CHARGED)
+    return info;
+  info.present = percent >= 0 && percent <= 100;
+  info.percent = info.present ? percent : -1;
+  info.charging = state == SDL_POWERSTATE_CHARGING;
+  return info;
 }
 
 // muOS's sleep on the Anbernic H700 handhelds turns off all the cores but one, slows that one to its

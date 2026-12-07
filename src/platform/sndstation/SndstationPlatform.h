@@ -29,6 +29,7 @@ class SndstationPlatform : public Sdl2Platform {
   bool menu_quits() const override { return true; }
   bool sleep(std::string& why) override;
   bool prefers_long_audio_buffer() const override { return false; }
+  HelperPriority audio_helper_priority() const override;
 
   const char* controller_name() const override;
 

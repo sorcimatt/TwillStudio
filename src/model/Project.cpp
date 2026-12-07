@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace twill {
 
@@ -108,7 +109,10 @@ const char* const kSyncNames[] = {"4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/
 int sync_index(float rate) { return std::max(0, std::min(6, int(rate * 6 + 0.5f))); }
 }  // namespace
 
-float lfo_sync_beats(float rate) { return kSyncBeats[sync_index(rate)]; }
+float lfo_sync_beats(float rate, float bar_beats) {
+  const int i = sync_index(rate);
+  return i <= 2 ? kSyncBeats[i] / 4 * bar_beats : kSyncBeats[i];  // the bars are the song's
+}
 
 std::string lfo_rate_text(const Modulator& m) {
   if (m.sync) return kSyncNames[sync_index(m.rate)];
@@ -624,6 +628,54 @@ std::string timing_label(int ms) {
   return std::to_string(ms < 0 ? -ms : ms) + (ms < 0 ? " ms early" : " ms late");
 }
 
+namespace {
+// Positions come from the sample clock and aren't exact: one a hair past a note's tick would start
+// it a block early. Within a millionth of a tick, a whole tick is taken as exact.
+double snap_tick(double x) {
+  const double n = std::round(x);
+  return std::fabs(x - n) < 1e-6 ? n : x;
+}
+}  // namespace
+
+Tick swing_unit(SwingGrid g) { return g == SwingGrid::Eighths ? kTicksPerQuarter / 2 : kTicksPerQuarter / 4; }
+
+namespace {
+// The start of the pair of steps `t` falls in, counted from its bar's start; false for a bar's odd
+// last step (in 7/8 or 7/16), which plays straight.
+bool swing_pair(double t, Tick unit, Tick bar, double& base) {
+  const double pair = 2.0 * unit;
+  const double origin = bar > 0 ? std::floor(t / bar) * bar : 0.0;
+  base = origin + std::floor((t - origin) / pair) * pair;
+  return bar <= 0 || base + pair <= origin + bar;
+}
+}  // namespace
+
+double swing_tick(double t, int swing, Tick unit, Tick bar) {
+  if (swing <= kSwingStraight || unit <= 0) return t;
+  double base;
+  if (!swing_pair(t, unit, bar, base)) return t;
+  const double pair = 2.0 * unit, r = t - base;
+  const double mid = pair * swing / 100.0;  // where the off-beat step plays
+  return snap_tick(base + (r < unit ? r * mid / unit : mid + (r - unit) * (pair - mid) / unit));
+}
+
+double unswing_tick(double t, int swing, Tick unit, Tick bar) {
+  if (swing <= kSwingStraight || unit <= 0) return t;
+  double base;
+  if (!swing_pair(t, unit, bar, base)) return t;
+  const double pair = 2.0 * unit, r = t - base;
+  const double mid = pair * swing / 100.0;
+  return snap_tick(base + (r < mid ? r * unit / mid : unit + (r - mid) * unit / (pair - mid)));
+}
+
+std::string swing_label(int swing) {
+  return swing <= kSwingStraight ? "Off" : std::to_string(swing) + "%";
+}
+
+std::string track_swing_label(int swing) { return swing == kSwingSong ? "Song's" : swing_label(swing); }
+
+const char* swing_grid_name(SwingGrid g) { return g == SwingGrid::Eighths ? "1/8" : "1/16"; }
+
 bool has_sound_preset(const Track& t) {
   return t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
 }
@@ -634,7 +686,7 @@ bool Track::operator==(const Track& o) const {
   return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
-         timing_ms == o.timing_ms &&
+         timing_ms == o.timing_ms && swing == o.swing &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] && fm_bank == o.fm_bank &&
 #if TWILL_PLUGINS
@@ -646,7 +698,8 @@ bool Track::operator==(const Track& o) const {
 bool Project::operator==(const Project& o) const {
   return name == o.name && tempo == o.tempo && time_sig_num == o.time_sig_num &&
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
-         loop_end == o.loop_end && key == o.key && scale == o.scale && mix == o.mix && midi_clock == o.midi_clock && tracks == o.tracks &&
+         loop_end == o.loop_end && key == o.key && scale == o.scale && mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
+         tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;
 }
 
@@ -665,6 +718,14 @@ Clip& Project::add_clip(int track, Tick length) {
   c.length = length;
   clips.push_back(c);
   return clips.back();
+}
+
+void Project::set_time_signature(int num, int den) {
+  time_sig_num = std::max(1, std::min(kTimeSigNumMax, num));
+  int best = 4;
+  for (int d : kTimeSigDens)
+    if (std::abs(d - den) < std::abs(best - den)) best = d;
+  time_sig_den = best;
 }
 
 Tick Project::song_end() const {

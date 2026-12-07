@@ -13,8 +13,11 @@ repository, keeping their original paths, and unmodified except for the change l
 Licence: MIT (the STM32 projects in that repository), see `LICENSE` here and `stmlib/LICENSE`; every
 file also carries its own notice.
 
-Two local changes, marked "Twill Studio" in the code:
+Three local changes, marked "Twill Studio" in the code:
 
+- `stmlib::Random`'s state is one per thread (`thread_local`) instead of one for the program, so voices
+  rendering on several threads don't share it; each `PlaitsVoice` keeps its own and puts it in place
+  while it renders.
 - The chiptune engine can restart its arpeggio (`ChiptuneEngine::restart_arpeggio()`, reached through
   `Voice::chiptune_engine()`), so that each note begins on its own pitch. Upstream, every trigger steps
   the arpeggio on from wherever it was.

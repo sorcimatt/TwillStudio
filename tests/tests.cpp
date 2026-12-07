@@ -16,12 +16,17 @@
 #include <thread>
 #include <vector>
 
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "app/App.h"
 #include "app/Paper.h"
 #include "app/ArrangementView.h"
 #include "app/InstrumentView.h"
 #include "app/Recorder.h"
 #include "platform/sdl2/AlsaCapture.h"
+#include "platform/sdl2/PowerSupply.h"
 #include "engine/Resampler.h"
 #include "engine/Sample.h"
 #include "app/MixerView.h"
@@ -236,6 +241,151 @@ void test_track_timing_in_loop() {
   }
 }
 
+// Swing moves every second 16th later: at 66%, the off-beat of each pair of 16ths (one 16th is
+// 6000 samples at 120 BPM) plays at 66% of the pair, 7920 samples in. On-beat steps stay put.
+void test_swing() {
+  twill::Project p = make_project();
+  p.swing = 66;
+  p.clips[0].notes = {note_at(0), note_at(Q / 4), note_at(Q / 2), note_at(3 * Q / 4)};
+  Recorder rec;
+  render(p, 0.6f, &rec);
+  std::vector<double> want = {0, 7920, 12000, 19920};
+  CHECK_MSG(rec.ons.size() == want.size(), "%zu notes", rec.ons.size());
+  for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+    CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "note %zu at %llu, want %.0f", i,
+              (unsigned long long)rec.ons[i].sample, want[i]);
+  // On 8ths, the second 8th moves instead; the 16th inside the first 8th moves with the stretch.
+  p.swing_grid = twill::SwingGrid::Eighths;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  want = {0, 7920, 15840, 19920};
+  CHECK_MSG(rec.ons.size() == want.size(), "8ths: %zu notes", rec.ons.size());
+  for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+    CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "8ths: note %zu at %llu, want %.0f", i,
+              (unsigned long long)rec.ons[i].sample, want[i]);
+  // A track can play straight under a swung song, or swing on its own.
+  p.swing_grid = twill::SwingGrid::Sixteenths;
+  p.tracks[0].swing = twill::kSwingStraight;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  CHECK(rec.ons.size() == 4 && near_exact(rec.ons[1].sample, 6000));
+  p.swing = twill::kSwingStraight;
+  p.tracks[0].swing = 75;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  CHECK(rec.ons.size() == 4 && near_exact(rec.ons[1].sample, 9000));
+}
+
+// The warp and its inverse; a note's length is its swung end less its swung start.
+void test_swing_ticks() {
+  const twill::Tick u = Q / 4;
+  for (int s : {50, 58, 66, 75})
+    for (double t : {-1000.0, 0.0, 100.0, 239.0, 240.0, 300.0, 479.0, 480.0, 1234.5, 99999.0}) {
+      const double w = twill::swing_tick(t, s, u);
+      CHECK_MSG(std::fabs(twill::unswing_tick(w, s, u) - t) < 1e-6, "%d%% at %.1f", s, t);
+    }
+  CHECK(twill::swing_tick(2 * u, 66, u) == 2 * u);  // pairs start where they did
+  CHECK(std::fabs(twill::swing_tick(u, 66, u) - 2 * u * 0.66) < 1e-9);
+  // A 16th on the beat stretches to 66% of the pair; the off-beat 16th shrinks to 34%.
+  CHECK(std::fabs(twill::swing_tick(u, 66, u) - twill::swing_tick(0, 66, u) - 316.8) < 1e-9);
+  CHECK(std::fabs(twill::swing_tick(2 * u, 66, u) - twill::swing_tick(u, 66, u) - 163.2) < 1e-9);
+}
+
+// Time signatures: a bar is the top number of beats of the bottom note; anything else is kept to
+// what Twill plays; the file keeps it; undo takes it back.
+void test_time_signature() {
+  twill::Project p = make_project();
+  CHECK(p.bar_ticks() == 4 * Q && p.beat_ticks() == Q);
+  p.set_time_signature(7, 8);
+  CHECK(p.time_sig_num == 7 && p.time_sig_den == 8);
+  CHECK(p.beat_ticks() == Q / 2 && p.bar_ticks() == 7 * Q / 2);
+  CHECK(p.bar_at(7 * Q / 2) == 1 && p.bar_at(7 * Q / 2 - 1) == 0 && p.bar_start(2) == 7 * Q);
+  CHECK(p.round_up_to_bar(1) == 7 * Q / 2 && p.round_up_to_bar(0) == 0);
+  p.set_time_signature(0, 4);
+  CHECK(p.time_sig_num == 1);
+  p.set_time_signature(40, 16);
+  CHECK(p.time_sig_num == twill::kTimeSigNumMax && p.time_sig_den == 16);
+  p.set_time_signature(5, 5);
+  CHECK(p.time_sig_den == 4);
+  p.set_time_signature(5, 7);
+  CHECK(p.time_sig_den == 8);
+  p.set_time_signature(2, 1);
+  CHECK(p.time_sig_den == 1 && p.bar_ticks() == 8 * Q);
+
+  twill::Project song = make_project();
+  song.set_time_signature(7, 8);
+  std::vector<uint8_t> bytes = twill::save_project(song);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.time_sig_num == 7 && back.time_sig_den == 8);
+  // A file saying 0/3 (from elsewhere): a whole number of ticks to a bar all the same.
+  twill::Project odd = make_project();
+  odd.time_sig_num = 0;
+  odd.time_sig_den = 3;
+  bytes = twill::save_project(odd);
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.time_sig_num == 1 && back.time_sig_den == 4);
+
+  twill::Project q = make_project();
+  twill::EditHistory h(q);
+  h.set_time_signature(5, 4);
+  h.set_time_signature(6, 4);  // one step, as the tempo's are
+  CHECK(q.time_sig_num == 6);
+  h.undo();
+  CHECK(q.time_sig_num == 4 && q.time_sig_den == 4);
+  h.redo();
+  CHECK(q.time_sig_num == 6);
+
+  // Synced LFOs: a bar is the song's.
+  CHECK(twill::lfo_sync_beats(2.0f / 6, 3.5f) == 3.5f && twill::lfo_sync_beats(0, 3.5f) == 14.0f);
+  CHECK(twill::lfo_sync_beats(4.0f / 6, 3.5f) == 1.0f);  // 1/4 stays a quarter
+}
+
+// Swing in odd bars: its pairs start at each bar, so every bar's first beat stays put, and a bar's
+// odd last step plays straight. In 4/4 nothing changes.
+void test_swing_odd_bars() {
+  const twill::Tick e = Q / 2, bar = 7 * e;  // 7/8, swung on eighths
+  CHECK(twill::swing_tick(bar, 66, e, bar) == bar);
+  CHECK(twill::swing_tick(2 * bar, 66, e, bar) == 2 * bar);
+  CHECK(std::fabs(twill::swing_tick(e, 66, e, bar) - 2 * e * 0.66) < 1e-9);
+  CHECK(std::fabs(twill::swing_tick(bar + e, 66, e, bar) - (bar + 2 * e * 0.66)) < 1e-9);
+  CHECK(twill::swing_tick(6 * e + 100, 66, e, bar) == 6 * e + 100);  // the seventh eighth: straight
+  for (double t : {0.0, 100.0, 479.0, 480.0, 2900.0, 3359.0, 3360.0, 3500.0, 9999.5})
+    CHECK_MSG(std::fabs(twill::unswing_tick(twill::swing_tick(t, 66, e, bar), 66, e, bar) - t) < 1e-6, "at %.1f", t);
+  for (double t : {0.0, 100.0, 240.0, 1234.5, 3840.0, 5000.0})
+    CHECK(twill::swing_tick(t, 66, Q / 4, 4 * Q) == twill::swing_tick(t, 66, Q / 4));
+}
+
+// Swing in a loop: nothing is lost or played twice, even when the loop ends where a swung note
+// would play (it plays at the end, before the wrap) or starts in the middle of a pair of 16ths.
+void test_swing_in_loop() {
+  for (twill::Tick ls : {twill::Tick(0), twill::Tick(Q / 8)})
+    for (twill::Tick le : {4 * Q, 4 * Q - Q / 8}) {
+      twill::Project p = make_project();
+      p.loop = true;
+      p.loop_start = ls;
+      p.loop_end = le;
+      p.swing = 75;
+      for (int i = 0; i < 16; ++i) p.clips[0].notes.push_back(note_at(i * Q / 4, uint8_t(40 + i)));
+      Recorder rec;
+      render(p, 6.0f, &rec);
+      // Which pass each note falls in: the first runs from 0 to the loop's end, the rest its length.
+      const double first = double(le) / Q * 24000, pass = double(le - ls) / Q * 24000;
+      const int passes = int((288000 - first) / pass);  // whole passes after the first
+      std::vector<std::vector<int>> got(size_t(passes + 2));
+      for (const auto& on : rec.ons) {
+        const size_t k = on.sample < first ? 0 : 1 + size_t((on.sample - first) / pass);
+        if (k < got.size()) got[k].push_back(on.pitch - 40);
+      }
+      for (int k = 0; k <= passes; ++k) {
+        std::vector<int> want;
+        for (int i = 0; i < 16; ++i)
+          if (i * Q / 4 < le && (k == 0 || i * Q / 4 >= ls)) want.push_back(i);
+        CHECK_MSG(got[size_t(k)] == want, "loop %lld-%lld, pass %d: %zu notes, want %zu", (long long)ls,
+                  (long long)le, k, got[size_t(k)].size(), want.size());
+      }
+    }
+}
+
 void test_placement_loops_its_clip() {
   // A half-bar clip placed at bar 2 for two bars: plays four times.
   twill::Project p = make_project(1, 2 * Q, 0);
@@ -343,6 +493,9 @@ twill::Project rich_project() {
   p.tracks[0].voices = 4;
   p.tracks[0].pan = -0.4f;
   p.tracks[0].timing_ms = -37;
+  p.tracks[0].swing = 61;
+  p.swing = 57;
+  p.swing_grid = twill::SwingGrid::Eighths;
   p.mix.reverb_lofi = true;
   p.mix.delay_width = 0.25f;
   p.tracks[1].mute = true;
@@ -1544,6 +1697,50 @@ void test_send_effects() {
   CHECK_MSG(energy(wet, 4800, 24000) > 1e-4, "reverb tail energy %.6f", energy(wet, 4800, 24000));
 }
 
+// Helper threads rendering voices change nothing: the demo song with a second Chords and Pad, sends
+// on, renders the same, sample for sample, with none, one and three, at two callback sizes.
+void test_worker_threads_same_output() {
+  twill::NullPlatform pl;
+  twill::App app{pl};
+  app.start();
+  twill::Project song = app.project();
+  for (size_t t = 0; t < song.tracks.size(); ++t) song.tracks[t].send_reverb = song.tracks[t].send_delay = 0.2f;
+  const size_t n = song.tracks.size();
+  for (size_t t = 0; t < n; ++t)
+    if (song.tracks[t].name == "Chords" || song.tracks[t].name == "Pad") song.tracks.push_back(song.tracks[t]);
+  song.loop = true;
+  auto render = [&](int threads, int block) {
+    twill::Engine e(32);
+    e.start_workers(threads);
+    e.submit(twill::build_snapshot(song, 8, 1));
+    e.play();
+    std::vector<float> out(size_t(48000 * 6) * 2);
+    for (size_t pos = 0; pos < out.size() / 2; pos += size_t(block)) {
+      const int k = int(std::min<size_t>(size_t(block), out.size() / 2 - pos));
+      e.render(&out[pos * 2], k);
+    }
+    return out;
+  };
+  const std::vector<float> alone = render(0, 256);
+  double energy = 0;
+  for (float x : alone) energy += double(x) * x;
+  CHECK(energy > 1);
+  for (int threads : {1, 3})
+    for (int block : {256, 700}) {
+      const std::vector<float> got = render(threads, block);
+      size_t diff = 0;
+      for (size_t i = 0; i < got.size(); ++i) diff += got[i] != alone[i];
+      CHECK_MSG(diff == 0, "%d threads, %d-frame blocks: %zu samples differ", threads, block, diff);
+    }
+  const std::vector<float> again = render(0, 256);
+  size_t diff = 0;
+  for (size_t i = 0; i < again.size(); ++i) diff += again[i] != alone[i];
+  size_t first = 0;
+  while (first < again.size() && again[first] == alone[first]) ++first;
+  CHECK_MSG(diff == 0, "no threads, again: %zu samples differ, the first at frame %zu (%g vs %g)", diff, first / 2,
+            first < again.size() ? again[first] : 0.0f, first < again.size() ? alone[first] : 0.0f);
+}
+
 // The delay: the first echo centred, then left, right, left..., as far apart as the width says, each
 // at the same power whatever the width. 120 BPM at 1/4: an echo every 24000 samples.
 void test_delay_width() {
@@ -2414,6 +2611,57 @@ void test_ui_arrangement_new_clip_and_undo() {
   CHECK(ui.app.project().tracks[1].arrangement.size() == placed);
 }
 
+// In 7/8, the arrangement's bars are the song's: a new clip is a bar of 7/8, the cursor steps by
+// them, and the menu's Time signature sets it.
+void test_ui_time_signature() {
+  UiDriver ui;
+  ui.tap(twill::kMenu);
+  int row = -1;
+  const auto& fields = ui.app.inspector_fields();
+  for (size_t i = 0; i < fields.size(); ++i)
+    if (fields[i].label == "Time signature") row = int(i);
+  CHECK(row >= 0);
+  if (row < 0) return;
+  CHECK(fields[size_t(row)].value() == "4/4");
+  // Left/Right: every time signature in order; R: a top number at a time.
+  auto adjust = [&](int step, bool coarse) { fields[size_t(row)].adjust(step, coarse); return fields[size_t(row)].value(); };
+  CHECK(adjust(1, false) == "4/8");
+  CHECK(adjust(1, false) == "4/16");
+  CHECK(adjust(1, false) == "5/1");
+  CHECK(adjust(-1, false) == "4/16");
+  CHECK(adjust(-1, false) == "4/8");
+  CHECK(adjust(-1, false) == "4/4");
+  CHECK(adjust(1, true) == "5/4");
+  CHECK(adjust(-1, true) == "4/4");
+  for (int i = 0; i < 20; ++i) adjust(1, true);
+  CHECK(adjust(0, false) == "16/4");  // as far as it goes
+  for (int i = 0; i < 20; ++i) adjust(-1, true);
+  CHECK(adjust(0, false) == "1/4");
+  for (int i = 0; i < 10; ++i) adjust(-1, false);
+  CHECK(adjust(0, false) == "1/1");
+  for (int i = 0; i < 6; ++i) adjust(1, true);
+  CHECK(adjust(0, false) == "7/1");
+  adjust(1, false), adjust(1, false), adjust(1, false);
+  CHECK_MSG(fields[size_t(row)].value() == "7/8", "%s", fields[size_t(row)].value().c_str());
+  ui.tap(twill::kMenu);  // closed
+  const Tick bar = 7 * Q / 2;
+  CHECK(ui.app.project().bar_ticks() == bar);
+  ui.tap(twill::kDown);  // Snare: bar 1 is empty
+  ui.tap(twill::kA);
+  const auto& arr = ui.app.project().tracks[1].arrangement;
+  bool found = false;
+  for (const twill::Placement& pl : arr)
+    if (pl.start == 0) {
+      found = true;
+      CHECK(pl.length == bar);
+      const twill::Clip* c = ui.app.project().find_clip(pl.clip_id);
+      CHECK(c && c->length == bar);
+    }
+  CHECK(found);
+  ui.tap(twill::kRight);
+  CHECK(ui.app.arrangement().cursor_song_position() % bar == 0 && ui.app.arrangement().cursor_song_position() > 0);
+}
+
 // Left and Right step a clip at a time: on a four-bar clip the cursor goes straight past it, never
 // part way along it where nothing shows it moving.
 void test_ui_arrangement_steps_over_clips() {
@@ -2916,6 +3164,7 @@ void test_sound_preset_file() {
   src.pan = 0.5f;
   src.send_delay = 0.7f;
   src.timing_ms = -42;  // part of the sound
+  src.swing = 70;       // not: the music's
   const std::vector<uint8_t> bytes = twill::save_sound(src, "Crunchy Kit");
   twill::Track got;
   std::string err;
@@ -2931,6 +3180,7 @@ void test_sound_preset_file() {
   CHECK(dest.level == p.tracks[0].level && dest.pan == p.tracks[0].pan && dest.name == p.tracks[0].name);
   CHECK(dest.sampler == src.sampler && dest.tone == src.tone && dest.voices == 0 && dest.mods[2] == src.mods[2]);
   CHECK(dest.timing_ms == -42);
+  CHECK(dest.swing == p.tracks[0].swing);
   // Not a sound: refused with a reason.
   std::vector<uint8_t> junk = {1, 2, 3};
   CHECK(!twill::load_sound(junk.data(), junk.size(), got, err) && !err.empty());
@@ -3050,7 +3300,7 @@ void test_ui_lane_velocity_and_automation() {
   ui.tap(twill::kRight);            // an empty cell, so X opens the clip panel
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
-  for (int i = 0; i < 5; ++i) ui.tap(twill::kDown);  // from Loop length past Grid, Key, Scale, Fold, to Lane
+  CHECK(ui.go_to_row("Lane"));
   ui.tap(twill::kRight);   // Velocity -> Harmonics
   ui.tap(twill::kRight);   // -> Timbre
   ui.tap(twill::kX);
@@ -3131,8 +3381,8 @@ void test_ui_menu_opens_project() {
   CHECK(!ui.app.inspector_open());
 }
 
-// In the arrangement, A + Right plays a clip for longer (repeating it); A + Y then makes its loop
-// that long instead, so it doesn't repeat.
+// In the arrangement, A + Y + Right plays a clip for longer, repeating its loop (which stays as
+// it is); the clip panel's Fit loop then makes the loop that long, so it doesn't repeat.
 void test_ui_arrange_no_repeat() {
   UiDriver ui;  // the cursor starts on the Kick's clip (one bar, played for eight)
   const twill::Placement pl = ui.app.project().tracks[0].arrangement[0];
@@ -3142,21 +3392,184 @@ void test_ui_arrange_no_repeat() {
   const Tick loop = c->length;
   const size_t notes = c->notes.size();
   ui.step(twill::kA);
-  ui.step(twill::kA | twill::kRight);
-  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kY);
+  ui.step(twill::kA | twill::kY | twill::kRight);
   ui.step(twill::kA | twill::kY);
   ui.step(twill::kA);
   ui.step(0);
   const twill::Placement& now = ui.app.project().tracks[0].arrangement[0];
   CHECK_MSG(now.length == pl.length + 4 * Q, "plays %d", int(now.length));
   c = ui.app.project().find_clip(pl.clip_id);
-  CHECK_MSG(c && c->length == now.offset + now.length && c->length != loop, "loop %d", c ? int(c->length) : -1);
-  CHECK(c && c->notes.size() == notes);  // the notes stay
+  CHECK_MSG(c && c->length == loop, "loop %d", c ? int(c->length) : -1);  // repeats
   CHECK(ui.app.project().tracks[0].arrangement.size() == 1);  // Y didn't duplicate
+  ui.tap(twill::kX);  // open it in the roll
+  ui.tap(twill::kRight);  // an empty cell, so X opens the clip panel
+  ui.tap(twill::kX);
+  CHECK(ui.go_to_row("Fit loop"));
+  ui.tap(twill::kA);
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK_MSG(c && c->length == now.offset + now.length, "loop %d", c ? int(c->length) : -1);
+  CHECK(c && c->notes.size() == notes);  // the notes stay
+  ui.tap(twill::kX, twill::kSelect);  // close the panel
   ui.tap(twill::kB, twill::kSelect);  // one undo: the loop back
   ui.tap(twill::kB, twill::kSelect);  // and the length
   c = ui.app.project().find_clip(pl.clip_id);
   CHECK(c && c->length == loop && ui.app.project().tracks[0].arrangement[0].length == pl.length);
+}
+
+// A new clip stretched with A + Right gets a longer loop, not repeats; shrinking it leaves the loop,
+// so stretching back shows the same notes. Each stretch is one undo step, loop and all.
+void test_ui_arrange_stretch_extends() {
+  UiDriver ui;
+  const Tick bar = 4 * Q;
+  const size_t before = ui.app.project().tracks[0].arrangement.size();
+  // Past the end of the Kick's clips: a new clip there.
+  Tick end = 0;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement) end = std::max(end, p.start + p.length);
+  for (int i = 0; i < int(end / bar) + 1; ++i) ui.tap(twill::kRight);
+  ui.tap(twill::kA);
+  const auto& arr = ui.app.project().tracks[0].arrangement;
+  CHECK_MSG(arr.size() == before + 1, "%zu placements", arr.size());
+  if (arr.size() != before + 1) return;
+  const twill::Placement pl = arr.back();
+  CHECK(pl.length == bar);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(0);
+  const twill::Placement* now = nullptr;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  const twill::Clip* c = ui.app.project().find_clip(pl.clip_id);
+  CHECK(now && c && now->length == 3 * bar && c->length == 3 * bar);
+  // Shrink: the placement only.
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kLeft);
+  ui.step(twill::kA);
+  ui.step(0);
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK(now && c && now->length == 2 * bar && c->length == 3 * bar);
+  // Undo the shrink, then the stretch (both bars, with the loop).
+  ui.tap(twill::kB, twill::kSelect);
+  ui.tap(twill::kB, twill::kSelect);
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK_MSG(now && c && now->length == bar && c->length == bar, "plays %d, loop %d", now ? int(now->length) : -1,
+            c ? int(c->length) : -1);
+}
+
+// A clip stretched or moved past the side of the view, with buttons or the pointer: the view follows
+// its moving end (GitHub issue 4).
+void test_ui_arrange_edge_follows() {
+  using twill::PointerEvent;
+  using twill::Tick;
+  const Tick bar = 4 * twill::kTicksPerQuarter;
+  auto in_view = [](twill::ArrangementView& arr, int track, int b) {
+    const twill::Rect r = arr.bar_rect(track, b);
+    return !r.empty() && r.right() <= arr.ruler_rect().right();
+  };
+  {
+    UiDriver ui;
+    twill::ArrangementView& arr = ui.app.arrangement();
+    const auto& snare = ui.app.project().tracks[1].arrangement;
+    CHECK(snare.size() == 1 && snare[0].start == 2 * bar);
+    ui.tap(twill::kDown);
+    ui.tap(twill::kRight);
+    ui.tap(twill::kRight);
+    CHECK(arr.cursor_bar() == 2 && arr.scroll_bar() == 0);
+    // A + Right until it reaches well past the right side.
+    ui.step(twill::kA);
+    for (int i = 0; i < 24; ++i) {
+      ui.step(twill::kA | twill::kRight);
+      ui.step(twill::kA);
+      const int last = int((snare[0].start + snare[0].length - 1) / bar);
+      CHECK_MSG(in_view(arr, 1, last), "step %d: bar %d, view from %d", i, last, arr.scroll_bar());
+    }
+    ui.step(0);
+    CHECK(snare[0].length > 20 * bar && arr.scroll_bar() > 0);
+    // B + Left: its start in view as it goes.
+    ui.step(twill::kB);
+    ui.step(twill::kB | twill::kLeft);
+    ui.step(twill::kB);
+    CHECK(snare[0].start == bar && in_view(arr, 1, 1));
+    ui.step(twill::kB | twill::kRight);
+    ui.step(twill::kB);
+    const int last = int((snare[0].start + snare[0].length - 1) / bar);
+    CHECK(snare[0].start == 2 * bar && in_view(arr, 1, last));
+    ui.step(0);
+  }
+  {
+    // The pointer: its end taken past the right side and held there, the view scrolls and the clip
+    // grows with it, a bar at a time; back from the side, it stops.
+    UiDriver ui;
+    twill::ArrangementView& arr = ui.app.arrangement();
+    const auto& snare = ui.app.project().tracks[1].arrangement;
+    ui.tap(twill::kLeft, twill::kL);  // zoomed out: twelve bars in view
+    const Tick length = snare[0].length;
+    const int end_bar = int((snare[0].start + length) / bar);
+    const twill::Rect e = arr.bar_rect(1, end_bar);
+    const int y = e.y + e.h / 2, right = arr.ruler_rect().right();
+    CHECK(!e.empty());
+    ui.pointer(PointerEvent::Down, e.x - 2, y);
+    ui.step(0);
+    ui.pointer(PointerEvent::Move, e.x + 20, y);
+    ui.step(0);
+    ui.pointer(PointerEvent::Move, right + 10, y);
+    ui.step(0);
+    const Tick reached = snare[0].length;
+    for (int i = 0; i < 40; ++i) ui.step(0);  // 640 ms
+    CHECK_MSG(arr.scroll_bar() >= 3 && snare[0].length >= reached + 3 * bar, "view from %d, %d bars",
+              arr.scroll_bar(), int(snare[0].length / bar));
+    CHECK(in_view(arr, 1, int((snare[0].start + snare[0].length - 1) / bar)));
+    ui.pointer(PointerEvent::Move, (e.x + right) / 2, y);
+    ui.step(0);
+    const int view = arr.scroll_bar();
+    for (int i = 0; i < 20; ++i) ui.step(0);
+    CHECK(arr.scroll_bar() == view);
+    ui.pointer(PointerEvent::Up, (e.x + right) / 2, y);
+    ui.step(0);
+    // One undo: back to how it was.
+    ui.app.history().undo();
+    CHECK(snare[0].length == length);
+  }
+}
+
+// While A is held, Y previews: down, the stretched clip repeats its loop; up, its new bars are
+// empty again. Letting go of A keeps whichever it is, as one undo step.
+void test_ui_arrange_repeat_preview() {
+  UiDriver ui;
+  const Tick bar = 4 * Q;
+  Tick end = 0;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement) end = std::max(end, p.start + p.length);
+  for (int i = 0; i < int(end / bar) + 1; ++i) ui.tap(twill::kRight);
+  ui.tap(twill::kA);  // a new one-bar clip
+  const twill::Placement pl = ui.app.project().tracks[0].arrangement.back();
+  auto now = [&] {
+    for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+      if (p.start == pl.start) return std::make_pair(p.length, ui.app.project().find_clip(p.clip_id)->length);
+    return std::make_pair(Tick(-1), Tick(-1));
+  };
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  CHECK(now() == std::make_pair(3 * bar, 3 * bar));  // extended
+  ui.step(twill::kA | twill::kY);
+  CHECK(now() == std::make_pair(3 * bar, bar));  // repeating
+  ui.step(twill::kA);
+  CHECK(now() == std::make_pair(3 * bar, 3 * bar));  // empty bars again
+  ui.step(twill::kA | twill::kY);
+  ui.step(twill::kY);  // A up first: repeating, kept
+  ui.step(0);
+  CHECK(now() == std::make_pair(3 * bar, bar));
+  ui.tap(twill::kB, twill::kSelect);  // one undo: the clip as it was
+  CHECK(now() == std::make_pair(bar, bar));
 }
 
 // Select all in the roll: Y + A, or the clip panel's row.
@@ -3265,8 +3678,8 @@ void test_fm_bank_files() {
 // bank 2's voices sounds the same, sample for sample, as engine 3 (bank 2).
 void test_fm_bank_plays() {
   auto play = [](int engine, const uint8_t* bank, const uint8_t* later_bank) {
-    twill::PlaitsVoice::seed_random(1);
     twill::PlaitsVoice v;
+    v.seed_random(1);
     twill::MacroParams p;
     p.engine = engine;
     p.note = 60;
@@ -3599,9 +4012,10 @@ void test_ui_settings_order() {
   ui.tap(twill::kMenu);
   std::string got;
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
-  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Render MIDI file, Music, Tempo, Key, "
-                           "Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
-                           "names, Output boost, Audio buffer, Help, Quick start, Controls, About, Quit Twill";
+  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Render MIDI file, Music, Tempo, "
+                           "Time signature, Swing, Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, "
+                           "Settings, Theme, New song names, Output boost, Audio buffer, Help, Quick start, Controls, About, "
+                           "Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
   CHECK(ui.app.inspector_title() == "Main menu");
   CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Name");  // past the heading
@@ -3649,6 +4063,249 @@ void test_ui_output_boost() {
   ui.tap(twill::kLeft);
   CHECK(ui.app.output_boost_db() == 3);
   ui.tap(twill::kB);
+}
+
+// The battery from the kernel's power supplies: the supply of type Battery that reports a charge,
+// not the USB or mains ones beside it (a handheld's axp2202-usb has a type and nothing else).
+void test_power_supply() {
+  auto write = [](const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::fputs(text.c_str(), f);
+    std::fclose(f);
+  };
+  const char* tmp = std::getenv("TMPDIR");
+  std::string root = std::string(tmp && *tmp ? tmp : "/tmp") + "/twill-power-XXXXXX";
+  CHECK(mkdtemp(&root[0]) != nullptr);
+  auto supply = [&](const std::string& name, const std::string& type, const std::string& capacity,
+                    const std::string& status) {
+    const std::string dir = root + "/" + name;
+    mkdir(dir.c_str(), 0755);
+    write(dir + "/type", type + "\n");
+    // An empty value means the file isn't there (not left over from the last call).
+    if (!capacity.empty()) write(dir + "/capacity", capacity + "\n");
+    else std::remove((dir + "/capacity").c_str());
+    if (!status.empty()) write(dir + "/status", status + "\n");
+    else std::remove((dir + "/status").c_str());
+  };
+  CHECK(!twill::read_power_supply(root).present);  // nothing there
+  supply("axp2202-usb", "USB", "", "");
+  CHECK(!twill::read_power_supply(root).present);  // no battery, just a supply
+  supply("axp2202-battery", "Battery", "56", "Discharging");
+  twill::PowerInfo p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 56 && !p.charging);
+  supply("axp2202-battery", "Battery", "81", "Charging");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 81 && p.charging);
+  supply("axp2202-battery", "Battery", "100", "Full");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 100 && !p.charging);
+  supply("axp2202-battery", "Battery", "12", "Not charging");  // on the charger, but not taking any
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 12 && p.charging);
+  supply("axp2202-battery", "Battery", "12", "Unknown");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && !p.charging);
+  supply("axp2202-battery", "Battery", "", "Discharging");  // a battery that won't say how full
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "250", "Discharging");  // nonsense
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "oops", "Discharging");
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "40", "");  // no status: not charging
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 40 && !p.charging);
+  CHECK(!twill::read_power_supply(root + "/missing").present);
+
+  // KNULLI's calibrated percentage (/tmp/battery.percent, from batteryplus) beats the gauge's own
+  // figure (a handheld's said 51% where the home screen said 60%); charging is still the supply's.
+  const std::string cal = root + ".percent";
+  supply("axp2202-battery", "Battery", "51", "Discharging");
+  write(cal, "60\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60 && !p.charging);
+  supply("axp2202-battery", "Battery", "51", "Charging");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60 && p.charging);
+  p = twill::read_power_supply(root);  // no file asked for: the gauge's
+  CHECK(p.present && p.percent == 51);
+  write(cal, "0\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 0);  // empty is a reading, not a missing one
+  for (const char* bad : {"", "\n", "abc\n", "101\n", "-3\n", "60%\n", "6 0\n"}) {  // not a percentage: the gauge's
+    write(cal, bad);
+    p = twill::read_power_supply(root, cal);
+    CHECK_MSG(p.present && p.percent == 51, "'%s' gave %d", bad, p.percent);
+  }
+  std::remove(cal.c_str());  // the daemon isn't running: the gauge's
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 51);
+  // A gauge that won't say, but the calibrated figure does.
+  supply("axp2202-battery", "Battery", "", "Discharging");
+  write(cal, "60\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60);
+  // It can't make a battery of a supply that isn't one, or of no supply at all.
+  supply("axp2202-battery", "Mains", "", "");
+  CHECK(!twill::read_power_supply(root, cal).present);
+  CHECK(!twill::read_power_supply(root + "/missing", cal).present);
+  std::remove(cal.c_str());
+
+  // Clean up.
+  for (const char* name : {"axp2202-usb", "axp2202-battery"})
+    for (const char* file : {"type", "capacity", "status"}) std::remove((root + "/" + name + "/" + file).c_str());
+  rmdir((root + "/axp2202-usb").c_str());
+  rmdir((root + "/axp2202-battery").c_str());
+  rmdir(root.c_str());
+}
+
+// TWILL_BATTERY: "56", "56,charging" or "none"; anything else isn't a setting.
+void test_battery_hook() {
+  bool set = false;
+  twill::PowerInfo p = twill::parse_battery_hook("56", set);
+  CHECK(set && p.present && p.percent == 56 && !p.charging);
+  p = twill::parse_battery_hook("80,charging", set);
+  CHECK(set && p.present && p.percent == 80 && p.charging);
+  p = twill::parse_battery_hook("none", set);
+  CHECK(set && !p.present);
+  p = twill::parse_battery_hook("0", set);
+  CHECK(set && p.present && p.percent == 0);
+  for (const char* bad : {"", "abc", "101", "-5", "56,dancing", "56 charging", "56%"}) {
+    twill::parse_battery_hook(bad, set);
+    CHECK_MSG(!set, "'%s'", bad);
+  }
+  twill::parse_battery_hook(nullptr, set);
+  CHECK(!set);
+}
+
+// What the top bar says: the percent, "+" ahead of it while charging, nothing without a reading.
+void test_battery_label() {
+  using twill::App;
+  using twill::PowerInfo;
+  CHECK(App::battery_label({true, 73, false}) == "73%");
+  CHECK(App::battery_label({true, 100, false}) == "100%");
+  CHECK(App::battery_label({true, 0, false}) == "0%");
+  CHECK(App::battery_label({true, 80, true}) == "80%");
+  CHECK(App::battery_label({false, 73, false}).empty());  // no battery
+  CHECK(App::battery_label({true, -1, false}).empty());   // not known
+  CHECK(App::battery_label({true, 101, false}).empty());
+  CHECK(App::battery_label(PowerInfo{}).empty());
+}
+
+// The Battery setting: its row only where there's a battery, off to start with, kept for the next
+// start, and the top bar's readout redrawn when the charge changes (asked every few seconds, not every frame).
+void test_ui_battery() {
+  using twill::App;
+  {  // No battery here (a desktop, the browser): no row, and turning it on shows nothing.
+    UiDriver ui;
+    ui.tap(twill::kMenu);
+    for (const twill::InspectorField& f : ui.app.inspector_fields()) CHECK(f.label != "Battery");
+    ui.tap(twill::kB);
+    ui.app.set_battery_shown(true);
+    ui.step(0);
+    CHECK(ui.app.battery_text().empty());
+    // Switched on, the row stays, though nothing can be read: so it can be switched off again.
+    ui.tap(twill::kMenu);
+    CHECK(ui.go_to_row("Battery"));
+    ui.tap(twill::kRight);
+    CHECK(!ui.app.battery_shown());
+    ui.tap(twill::kB);
+  }
+  UiDriver ui;
+  ui.platform.power = {true, 56, false};
+  CHECK(!ui.app.battery_shown());
+  CHECK(ui.app.battery_text().empty());
+  const int asked_while_off = ui.platform.power_asks;
+  ui.platform.advance_ms(120000);
+  ui.step(0);
+  CHECK(ui.platform.power_asks == asked_while_off);  // off: never asked
+  // The row is in the settings, after Output boost.
+  ui.tap(twill::kMenu);
+  std::string labels;
+  for (const twill::InspectorField& f : ui.app.inspector_fields()) labels += f.label + ",";
+  CHECK_MSG(labels.find("Output boost,Battery,") != std::string::npos, "%s", labels.c_str());
+  CHECK(ui.go_to_row("Battery"));
+  const auto value = [&] { return ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value(); };
+  CHECK(value() == "Off");
+  const auto top_bar = [&] {  // the top bar's pixels
+    const int rows = 40;
+    return std::vector<uint32_t>(ui.canvas.pixels(), ui.canvas.pixels() + size_t(rows) * size_t(ui.canvas.stride()));
+  };
+  ui.tap(twill::kB);
+  ui.step(0);
+  const std::vector<uint32_t> off_bar = top_bar();
+  ui.tap(twill::kMenu);
+  CHECK(ui.go_to_row("Battery"));
+  ui.tap(twill::kRight);
+  CHECK(value() == "Percent");
+  CHECK(ui.app.battery_shown());
+  CHECK(ui.app.battery_text() == "56%");
+  ui.tap(twill::kB);
+  ui.step(0);
+  CHECK(top_bar() != off_bar);  // drawn
+  // The charge falls: not noticed until the next poll, then shown.
+  ui.platform.power = {true, 55, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 / 2);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "56%");
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 / 2 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "55%");
+  const std::vector<uint32_t> on_battery_bar = top_bar();
+  // Charging, and then low.
+  ui.platform.power = {true, 55, true};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "55%");
+  CHECK(top_bar() != on_battery_bar);  // the bolt
+  ui.platform.power = {true, App::kBatteryLow, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "15%");
+  // Nothing redrawn when nothing changed.
+  ui.canvas.take_dirty();
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  // The battery goes (unplugged from a dock that had one): the readout goes with it.
+  ui.platform.power = {};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text().empty());
+  ui.platform.power = {true, 90, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "90%");
+  // While REC shows, the readout gives way to it: the bar is as it is with the battery off.
+  ui.app.toggle_recording();
+  ui.step(0);
+  const std::vector<uint32_t> rec_bar = top_bar();
+  ui.app.set_battery_shown(false);
+  ui.step(0);
+  CHECK(top_bar() == rec_bar);
+  ui.app.set_battery_shown(true);
+  ui.step(0);
+  CHECK(top_bar() == rec_bar);
+  ui.app.toggle_recording();
+  ui.step(0);
+  CHECK(top_bar() != rec_bar);
+
+  // Kept for the next start; and off stays out of settings.txt.
+  {
+    twill::App next(ui.platform);
+    next.start();
+    CHECK(next.battery_shown());
+    next.stop();
+  }
+  ui.app.set_battery_shown(false);
+  CHECK(ui.app.battery_text().empty());
+  std::vector<uint8_t> bytes;
+  CHECK(ui.platform.read_file("settings.txt", bytes));
+  CHECK(std::string(bytes.begin(), bytes.end()).find("battery") == std::string::npos);
+  twill::App again(ui.platform);
+  again.start();
+  CHECK(!again.battery_shown());
+  again.stop();
 }
 
 // A settings value too long for its row is cut short with "...", never past the room it has.
@@ -3971,8 +4628,8 @@ void test_chiptune_arpeggio() {
     return n > 1 ? (n - 1) * 48000.0 / (last - first) : 0.0;
   };
   auto near = [](double f, double want) { return std::fabs(std::log2(f / want)) < 0.03; };  // half a semitone
-  twill::PlaitsVoice::seed_random(1);
   twill::PlaitsVoice v;
+  v.seed_random(1);
   twill::MacroParams p;
   p.engine = 7;
   p.note = 57;          // A3, 220 Hz
@@ -4029,8 +4686,8 @@ void test_chiptune_arpeggio() {
 // internal decay envelope: Decay changes nothing, and the ADSR's level does.
 void test_adsr_drives_modulation_amounts() {
   auto render = [](float decay, float envelope) {
-    twill::PlaitsVoice::seed_random(1);
     twill::PlaitsVoice v;
+    v.seed_random(1);
     twill::MacroParams p;
     p.engine = 8;
     p.note = 48;
@@ -5505,6 +6162,25 @@ void test_plugin_track_plays() {
   CHECK(std::fabs(out[size_t(2 * (block + 10)) + 1] - 0.5f * 0.8f) < 1e-6f);
 }
 
+// With helpers, plugins play on one of them alongside the voices, and so sound one plugin block
+// later: the same notes, the same sound, kPluginBlock frames on.
+void test_plugin_on_a_helper() {
+  FakePlugin alone_fake, helped_fake;
+  twill::Engine alone(16), helped(16);
+  helped.start_workers(3);
+  const std::vector<float> a = render_plugin(plugin_project(), alone_fake, 1.0f, alone);
+  const std::vector<float> h = render_plugin(plugin_project(), helped_fake, 1.0f, helped);
+  CHECK_MSG(helped_fake.evs.size() == alone_fake.evs.size(), "%zu events vs %zu", helped_fake.evs.size(),
+            alone_fake.evs.size());
+  for (size_t i = 0; i < std::min(helped_fake.evs.size(), alone_fake.evs.size()); ++i)
+    CHECK(helped_fake.evs[i].at == alone_fake.evs[i].at && helped_fake.evs[i].pitch == alone_fake.evs[i].pitch);
+  const size_t shift = 2 * size_t(twill::Engine::kPluginBlock);
+  size_t diff = 0;
+  for (size_t i = 0; i + shift < h.size(); ++i) diff += h[i + shift] != a[i];
+  for (size_t i = 0; i < shift; ++i) diff += h[i] != 0.0f;
+  CHECK_MSG(diff == 0, "%zu samples differ from playing on the audio thread, a block later", diff);
+}
+
 // A note played live reaches it; Stop lets go of every note it holds.
 void test_plugin_live_and_stop() {
   FakePlugin fake;
@@ -5689,8 +6365,15 @@ int main(int argc, char** argv) {
       {"timing_at_120", test_timing_at_120},
       {"chiptune_arpeggio", test_chiptune_arpeggio},
       {"ui_settings_order", test_ui_settings_order},
+      {"ui_arrange_stretch_extends", test_ui_arrange_stretch_extends},
+      {"ui_arrange_repeat_preview", test_ui_arrange_repeat_preview},
+      {"ui_arrange_edge_follows", test_ui_arrange_edge_follows},
       {"ui_arrange_no_repeat", test_ui_arrange_no_repeat},
       {"ui_output_boost", test_ui_output_boost},
+      {"power_supply", test_power_supply},
+      {"battery_hook", test_battery_hook},
+      {"battery_label", test_battery_label},
+      {"ui_battery", test_ui_battery},
       {"fit_text", test_fit_text},
       {"ui_pick_multisample", test_ui_pick_multisample},
       {"sfz_reader", test_sfz_reader},
@@ -5717,6 +6400,11 @@ int main(int argc, char** argv) {
       {"loop_region", test_loop_region},
       {"track_timing", test_track_timing},
       {"track_timing_in_loop", test_track_timing_in_loop},
+      {"swing", test_swing},
+      {"swing_ticks", test_swing_ticks},
+      {"time_signature", test_time_signature},
+      {"swing_odd_bars", test_swing_odd_bars},
+      {"swing_in_loop", test_swing_in_loop},
       {"placement_loops_its_clip", test_placement_loops_its_clip},
       {"placement_offset", test_placement_offset},
       {"probability", test_probability},
@@ -5758,6 +6446,7 @@ int main(int argc, char** argv) {
       {"kit_slot_sends", test_kit_slot_sends},
       {"reverb_types", test_reverb_types},
       {"delay_width", test_delay_width},
+      {"worker_threads_same_output", test_worker_threads_same_output},
       {"delay_divisions", test_delay_divisions},
       {"effect_automation", test_effect_automation},
       {"midi_parser", test_midi_parser},
@@ -5779,6 +6468,7 @@ int main(int argc, char** argv) {
       {"ui_note_panel_start_length_snap", test_ui_note_panel_start_length_snap},
       {"ui_rectangle_select_and_delete", test_ui_rectangle_select_and_delete},
       {"ui_arrangement_new_clip_and_undo", test_ui_arrangement_new_clip_and_undo},
+      {"ui_time_signature", test_ui_time_signature},
       {"ui_sound_view_kit", test_ui_sound_view_kit},
       {"ui_unused_samples_freed", test_ui_unused_samples_freed},
       {"ui_browser_up_a_folder", test_ui_browser_up_a_folder},
@@ -5830,6 +6520,7 @@ int main(int argc, char** argv) {
       {"ui_quitting", test_ui_quitting},
 #if TWILL_PLUGINS
       {"plugin_track_plays", test_plugin_track_plays},
+      {"plugin_on_a_helper", test_plugin_on_a_helper},
       {"plugin_live_and_stop", test_plugin_live_and_stop},
       {"plugin_file_round_trip", test_plugin_file_round_trip},
       {"plugin_moves_with_its_track", test_plugin_moves_with_its_track},

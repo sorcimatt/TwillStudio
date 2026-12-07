@@ -76,6 +76,8 @@ cache, set `EM_CACHE` to a folder you own.
 - `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` runs without a display or sound device.
 - `TWILL_DATA_DIR=/some/folder` keeps songs, samples and settings there instead of the usual folder.
 - `TWILL_POINTER_LOG=1` logs each mouse or touch event, its gesture, and how long the frame took.
+- `TWILL_BATTERY=56` pretends the battery is at 56% (`56,charging` for charging, `none` for no battery),
+  to try the Battery setting on a machine without one.
 - `TWILL_CAPTURE=1` lets a handheld record samples. Every handheld launcher sets it: KNULLI,
   sndstation, TrimUI and NextUI were each tested with a USB synth; PortMaster and muOS weren't.
 - A file named `screenshot.request` in the data folder makes the app save the screen to

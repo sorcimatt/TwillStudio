@@ -299,7 +299,9 @@ struct Modulator {
 const char* mod_type_name(ModType t);
 const char* lfo_shape_name(LfoShape s);
 float lfo_hz(float rate);                  // free-running rate
-float lfo_sync_beats(float rate);          // synced rate: length of a cycle in beats
+// Synced rate: length of a cycle in quarter notes; "1 bar" and longer follow the song's bar,
+// `bar_beats` quarter notes long.
+float lfo_sync_beats(float rate, float bar_beats = 4);
 std::string lfo_rate_text(const Modulator& m);
 // Parameters a modulator can drive on an instrument, in menu order.
 std::vector<ParamId> mod_destinations(InstrumentType t);
@@ -346,6 +348,9 @@ struct Track {
   // sound that's slow to start; above 0 late. Part of the sound, so sound presets keep it
   // (track chunk version 13).
   int timing_ms = 0;
+  // Its own swing (see swing_tick()), or kSwingSong to follow the song's. Part of the music, not the
+  // sound, so sound presets don't keep it (track chunk version 14).
+  int swing = -1;
   Modulator mods[kModulators];
   int midi_channel = 0;  // MIDI Out tracks: 0-15 (track chunk version 4)
   int midi_cc[2] = {1, 74};  // MIDI Out tracks: the controllers kParamMidiCcA/B send (version 5)
@@ -369,6 +374,21 @@ void copy_sound(const Track& from, Track& to);
 constexpr int kTimingMs = 250;  // Track::timing_ms's range, either way
 // "On the beat", "30 ms early", "12 ms late".
 std::string timing_label(int ms);
+// Swing (design §2, "Grooves"): on a grid of 16ths or 8ths, every second step plays later. The
+// amount is where that off-beat step falls in its pair of steps, in percent: 50 is straight, 66 a
+// triplet feel, 75 the most. Notes keep their places in the piano roll; they play swung.
+constexpr int kSwingSong = -1, kSwingStraight = 50, kSwingMax = 75;
+enum class SwingGrid : uint8_t { Sixteenths = 0, Eighths = 1 };
+Tick swing_unit(SwingGrid g);  // a step of the grid, in ticks
+// Where a song position plays with swing, and back. Positions are in ticks; the pairs of steps
+// start at each bar (`bar` ticks long; 0: one pair after another from 0), so a bar's first beat
+// never moves. A bar with an odd number of steps (7/8 on eighths) plays its last one straight.
+double swing_tick(double tick, int swing, Tick unit, Tick bar = 0);
+double unswing_tick(double tick, int swing, Tick unit, Tick bar = 0);
+// "Off", "58%"; a track's: "Song's", "Off", "58%".
+std::string swing_label(int swing);
+std::string track_swing_label(int swing);
+const char* swing_grid_name(SwingGrid g);
 // Whether a track's sound can be kept as a preset: the synth and the sampler (not MIDI Out or a
 // plugin).
 bool has_sound_preset(const Track& t);
@@ -408,12 +428,18 @@ struct MixSettings {
   void set(ParamId id, float value);
 };
 
+// Time signatures Twill plays: 1 to 16 beats of a whole, half, quarter, eighth or sixteenth note.
+constexpr int kTimeSigNumMax = 16;
+constexpr int kTimeSigDens[] = {1, 2, 4, 8, 16};
+
 // MIDI clock (24 a beat, with start, stop and continue): sent, followed, or neither.
 enum class MidiClock : uint8_t { Off = 0, Send = 1, Follow = 2 };
 
 struct Project {
   std::string name = "Untitled";
   float tempo = 120;
+  // The time signature (design §2, "Time signature"): every bar of the song has it. Set it through
+  // set_time_signature(), which keeps it to what Twill plays.
   int time_sig_num = 4, time_sig_den = 4;
   bool loop = true;
   Tick loop_start = 0, loop_end = 4 * 4 * kTicksPerQuarter;
@@ -421,11 +447,23 @@ struct Project {
   ScaleType scale = ScaleType::Chromatic;  // for the piano roll's scale mode (file version 2)
   MixSettings mix;                         // file version 3
   MidiClock midi_clock = MidiClock::Off;   // file version 4
+  int swing = kSwingStraight;              // file version 10, with swing_grid
+  SwingGrid swing_grid = SwingGrid::Sixteenths;
   std::vector<Track> tracks;
   std::vector<Clip> clips;
   uint32_t next_clip_id = 1;
 
   bool operator==(const Project& o) const;
+  // Bars and beats: a beat is the time signature's bottom note (a quarter in 4/4, an eighth in 7/8),
+  // a bar its top number of them. All bar arithmetic goes through these, so they are where changes
+  // of meter within a song would go.
+  Tick beat_ticks() const { return 4 * kTicksPerQuarter / time_sig_den; }
+  Tick bar_ticks() const { return time_sig_num * beat_ticks(); }
+  int bar_at(Tick t) const { return int(t / bar_ticks()); }        // from 0
+  Tick bar_start(int bar) const { return Tick(bar) * bar_ticks(); }
+  Tick round_up_to_bar(Tick t) const { return (t + bar_ticks() - 1) / bar_ticks() * bar_ticks(); }
+  // Clamped to kTimeSigNumMax and the nearest of kTimeSigDens.
+  void set_time_signature(int num, int den);
   Clip* find_clip(uint32_t id);
   const Clip* find_clip(uint32_t id) const;
   Clip& add_clip(int track, Tick length);

@@ -144,6 +144,67 @@ easier, not harder). A DAW plugin build is not planned.
   tempo change, locate or loop) rather than summed block by block.
 - **Grooves** shift note start times at playback by a per-grid-position amount, so the stored notes stay
   on the grid and the feel can be swapped.
+- **Time signature** (after 0.9.5): one per song, 1 to 16 beats of a whole, half, quarter, eighth or
+  sixteenth note (Main menu, under Tempo: Left/Right steps through them all in order, 1/1, 1/2, 1/4,
+  1/8, 1/16, 2/1 ... 16/16; R + Left/Right a top number at a time). One row, with R still meaning
+  bigger steps: a second row for the bottom number, or R meaning "bottom number" here alone, read as
+  confusing. A
+  beat is the bottom note and a bar that many of them; everything counted in bars follows it: the
+  piano roll's grid, ruler and positions, the arrangement's bars, new clips, clip loop lengths (a
+  beat at a time), the song loop and render length, the delay's and synced LFOs' "bar". Swing pairs
+  its steps from each bar's start, so a bar's first beat never moves and an odd bar (7/8 on eighths)
+  plays its last step straight. Changing it keeps every note where it is in time; only the bar lines
+  move. All bar arithmetic goes through `Project::bar_ticks()`, `bar_at()` and `bar_start()`, which
+  is where meter changes within a song would go.
+
+### Rendering on several cores (after 0.9.1)
+
+On handhelds the voices render on helper threads beside the audio thread, one for each core but the
+audio thread's, up to three (`Engine::start_workers`; `TWILL_THREADS` sets how many, 0 none). Not on
+desktops or in the browser.
+
+- **Same sound, sample for sample.** Each 12-sample grid block stays as it was: the audio thread
+  starts notes, updates lanes and, in voice order, the modulators (the random LFOs share one
+  generator). Then the block's voices are shared out; each renders into its own buffer
+  (`render_voice`), and the audio thread adds them up in voice order, so the sums don't depend on who
+  rendered what (tested with 0, 1 and 3 helpers, at two callback sizes). Voices can't render a whole
+  callback ahead: which voice a note takes depends on how the others ended the block before.
+- **Each synth voice keeps its own noise generator.** Plaits draws noise from one global generator
+  (`stmlib::Random`, now `thread_local` in the vendored copy); each `PlaitsVoice` puts its own state in
+  place while it renders. So the noisy engines' samples changed once, in this version (same character).
+- **Sharing out.** One atomic holds the block's number, its job count and the next job; a thread takes
+  a job by advancing it, which only succeeds while the block is current, so a late helper can't take
+  or lose one of the next block's. The audio thread takes jobs too, so a helper slow to wake costs
+  nothing. Helpers sleep between callbacks. During one, a helper with nothing to take spins 200 µs for
+  the next grid block's voices, then sleeps until the audio thread posts more (after 0.9.5). 50 µs
+  made the worst blocks 10-20 points worse on the Brick Pro (sndstation, ondemand governor): helpers
+  fell asleep between grid blocks and woke late; 200 µs matched the old spinning there. Until then
+  they spun through the whole callback, holding every core at real-time priority even while the audio
+  thread played a plugin. On sndstation (PREEMPT_RT, real-time throttling off) that left ordinary
+  threads, such as a plugin's streaming or message thread, only the kernel's small reserve (50 ms a
+  second, served late): a plugin whose audio thread waited on a lock one of them held stalled about
+  950 ms. Measured with a stand-in plugin (branch `sched-experiments`, `twill_sched_bench`) on the
+  RG28XX and the Brick Pro: the same headroom as before without plugins, a quarter of the CPU on a light
+  song, and waits of a few ms instead of ~950.
+- **Plugins play on a helper** (sndstation, after 0.9.5). With helpers running, each plugin block a
+  helper plays the plugins while the audio thread renders the voices, instead of the audio thread
+  playing them first. A plugin track then sounds one plugin block later (4 ms after the other
+  instruments, not 2; the same notes and sound, tested). If no helper takes the block in time, the
+  audio thread plays it itself. The CLAP host takes whichever thread plays a plugin as its audio
+  thread. Measured (heavy song plus a stand-in plugin): 30% average load instead of 40%.
+- **Priority.** Helpers are real-time just below the audio thread (69 to its 70; on sndstation one
+  below the unit's setting), and not real-time while it isn't (`Platform::audio_real_time`), checked
+  as they go. Above or equal to it, a helper spinning for work could keep the audio thread off its core:
+  that happened on the original Brick (767 late blocks) and again after a buffer change, whose new audio
+  thread had been left at normal priority since the start (fixed for every build). A long wait for a
+  helper sleeps 20 us so one stuck on the same core can finish.
+- **Measured** (`twill_bench`, `compare:` lines; real-time, paced as a sound device, full speed; average /
+  99th percentile / worst block, % of the block's time), 1 thread -> 4:
+  original Brick (KNULLI, 1.4 GHz): demo 256 frames 41/64/70 -> 18/26/78*, heavy 256 61/89/102 -> 25/33/35,
+  heavy 1024 59/85/88 -> 23/30/31. Brick Pro (KNULLI, 1.6 GHz): demo 256 34/54/61 -> 15/31/82*, heavy 256
+  53/79/95 -> 21/29/30, heavy 1024 52/73/76 -> 20/27/27. (* one stray block a run, under the limit.)
+  In the app: the Brick and the Brick Pro play at the Low buffer (512 frames) with 0 late blocks (highest
+  28% and 52%, the latter across a sleep); the RG28XX at sndstation's 256 frames: highest 25%, 0 late.
 
 ### Threads and edits
 
@@ -577,6 +638,18 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   notes just after the loop start play before the wrap, a late track's from the loop's end after
   it; on the first pass a late track plays nothing from before the start. Notes played live and
   automation lanes are not moved. The offset is held to half the loop's length.
+- *As built (after 0.9.2):* **Swing**, the first of §2's grooves. Main menu, under Music: *Swing*
+  (Off, 51% to 75%) and *Swing on* (1/16 or 1/8). The amount is where the off-beat step of each
+  pair falls, as on drum machines: 50% straight, 66% a triplet feel. PROJ version 10. A track's
+  *Swing* on its Sound page (after Timing) is "Song's" (the default) or its own amount, Off
+  included, so hats can swing over a straight bass or the other way round; track chunk version 14.
+  It isn't part of the sound, so sound presets don't keep it. The notes stay where they are: the
+  engine warps song time piecewise-linearly within each pair (swing_tick(); the pairs start at 0,
+  so bar lines never move) and finds the notes whose swung places fall in each block, by looking
+  up the unswung window (unswing_tick()). Each note's end is swung too, so a 16th on the beat
+  lasts longer and one off it shorter. Notes in between grid steps move with the stretch. The
+  loop's ends stay put: a note swung past the loop's end plays at the end, before the wrap.
+  Timing applies after swing. Automation, LFOs and the arpeggiator aren't swung.
 - *As built (0.8.1):* a note cut off for a new one (a track's polyphony, a one-voice sampler track,
   a drum hit again, the engine's voice pool) fades out over 5 ms on its own voice while the new note
   starts at once on another; the engine keeps 2 voices beyond its pool for these fades. A one-voice
@@ -867,11 +940,42 @@ four hints at 640x480).
   it plays once. The notes stay where they are (a longer loop has empty bars at its end; a shorter
   one hides later notes, which come back if it's lengthened). Every placement of the clip plays the
   new loop. One undo step.
+- *Changed after 0.9.2 (GitHub issue 2):* **stretching a clip extends it** instead of repeating it.
+  A + Right, dragging its end, or Length in its panel: when the placement grows past the clip's
+  loop, the loop grows with it (new bars empty), in the same undo step. Repeats come from Duplicate
+  (Y, linked copies). Shrinking shortens only the placement, so the hidden notes come back when it's
+  stretched again. A clip that already repeated (songs from before, or a loop set shorter in the
+  roll) keeps repeating when stretched. **A + Y + Left/Right** stretches the old way: the loop stays
+  as it is and the clip repeats it (the hints say so while A, then Y, is held). Y previews: while A
+  is held, Y down shows the stretch repeating and Y up shows it extended, in either order, worked
+  out each time from the clip as it was when A went down; letting go of A keeps what's showing. "No repeat" moved
+  from A + Y to the clip panels as **Fit loop** (the roll's, under Loop length, for the placement
+  the roll was opened from; and the arrangement's, from a right-click or a long touch): the loop
+  set to what the placement plays, shorter included.
 - **Output boost** (main menu, Settings: Off, +3, +6, +9, +12 dB; kept in `settings.txt`): gain
   before the master limiter, for a device that plays quietly. Twill's mixes peak at the limiter's
   ceiling but average about -21 dBFS RMS (the demo song), some 10 dB under commercial music; on the
   RG28XX under sndstation that was too quiet even with the hardware at full. It's live playback
   only: renders and stems use an engine of their own and stay as mixed.
+- **Battery** (main menu, Settings: Off or Percent; kept in `settings.txt` as `battery=on`): the
+  charge in the top bar, just left of the transport: "73%" in grey, in ink with a lightning bolt before it while charging,
+  orange at 15% and under, and hidden while REC shows (at 640 x 480 the two together left no room
+  for the track name). It's off to start with, and the row is there only where the platform
+  reports a battery (`Platform::power_info`), so a desktop or the browser never offers it.
+  Percent only: a time left would need an estimate from a drain that swings with the song, and a
+  wrong one is worse than none. Charging is a drawn bolt (the fonts are ASCII), not "CHG", which crowded the track name on a
+  640 x 480 screen; on a narrower one the readout gives way to the tabs, and the track name to it.
+  It stands closer to its neighbours than the rest of the bar, so at 640 x 480 a short track name
+  ("DRUMS") stays whole in every state but charging at 100%.
+  The charge comes from the kernel's power supplies (`/sys/class/power_supply`: the supply of type
+  `Battery`; the USB supply beside it has a type and no capacity), and from SDL after that, for a
+  laptop; SDL alone says "unknown" on many handhelds. KNULLI shows another figure than the gauge's:
+  its `batteryplus` daemon learns a voltage calibration and writes it to `/tmp/battery.percent`,
+  which the home screen, its battery HUD and its low-battery check read (on an RG35XX Plus the
+  gauge said 51% where the home screen said 60%). Twill takes the percentage from that file when
+  it holds a valid one, and charging from the kernel either way. The app asks every 5 s (the
+  charge moves in minutes, but a charger plugged in should show soon) and redraws the top bar only
+  when the reading changed.
 - **A button that closes a panel is the panel's until it's let go.** B closes a panel on its press;
   its release used to reach the view underneath, and in the arrangement releasing B deletes the
   clip under the cursor.

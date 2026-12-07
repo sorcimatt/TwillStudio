@@ -14,7 +14,23 @@ namespace {
 constexpr float kRulerH = 22, kHeaderW = 128, kRowH = 46, kBarW = 64;
 constexpr float kNameSize = 20, kSmallSize = 12, kRulerText = 14;
 constexpr float kNameBaseline = 21, kEngineBaseline = 37;  // from the top of the row
+
+// A clip stretched longer in the arrangement gets a longer loop to match, its new bars empty, rather
+// than repeating (Duplicate repeats it). Shrinking leaves the loop alone, so notes past the new end
+// come back when it's stretched again; a clip that already repeated (as songs from before did, and
+// as a loop set shorter in the roll does) keeps repeating. Call after changing the placement's
+// length from `old_length`, inside the same undo group.
+void grow_loop(EditHistory& h, const Project& p, const Placement& pl, Tick old_length) {
+  const Clip* c = p.find_clip(pl.clip_id);
+  if (!c || pl.offset + old_length > c->length || pl.offset + pl.length <= c->length) return;
+  Clip copy = *c;
+  copy.length = pl.offset + pl.length;
+  h.change_clip(copy);
+}
 }  // namespace
+
+Tick ArrangementView::bar_ticks() const { return app_.project().bar_ticks(); }
+Tick ArrangementView::cursor_song_position() const { return std::max(0, cursor_bar_) * bar_ticks(); }
 
 ArrangementView::Layout ArrangementView::layout() const {
   const Rect c = app_.content_rect();
@@ -34,7 +50,7 @@ int ArrangementView::bar_x(const Layout& l, double bar) const {
 
 int ArrangementView::placement_at(int track, int bar) const {
   const auto& arr = app_.project().tracks[size_t(track)].arrangement;
-  const Tick t = bar * kBar;
+  const Tick t = bar * bar_ticks();
   for (size_t i = 0; i < arr.size(); ++i)
     if (arr[i].start <= t && t < arr[i].start + arr[i].length) return int(i);
   return -1;
@@ -61,7 +77,7 @@ void ArrangementView::paste() {
   }
   const int track = app_.track();
   if (cursor_bar_ < 0) return;
-  const Tick at = cursor_bar_ * kBar;
+  const Tick at = cursor_bar_ * bar_ticks();
   for (const Placement& o : app_.project().tracks[size_t(track)].arrangement)
     if (at < o.start + o.length && o.start < at + board.length) {
       app_.message("No room here for the clip");
@@ -82,8 +98,13 @@ void ArrangementView::paste() {
 
 void ArrangementView::clamp_scroll(const Layout& l) {
   const int visible_bars = std::max(1, l.grid.w / l.bar_w);
-  if (cursor_bar_ >= 0 && cursor_bar_ < scroll_bar_) scroll_bar_ = cursor_bar_;
-  if (cursor_bar_ >= scroll_bar_ + visible_bars) scroll_bar_ = cursor_bar_ - visible_bars + 1;
+  auto show = [&](int bar) {
+    if (bar < 0) return;
+    if (bar < scroll_bar_) scroll_bar_ = bar;
+    if (bar >= scroll_bar_ + visible_bars) scroll_bar_ = bar - visible_bars + 1;
+  };
+  show(cursor_bar_);
+  show(edge_bar_);  // second, so it wins when a clip is wider than the view
   const int visible_tracks = std::max(1, l.grid.h / l.row_h);
   const int t = app_.track();
   if (t < top_track_) top_track_ = t;
@@ -218,6 +239,32 @@ void ArrangementView::open_main_menu() {
                       return std::string(b);
                     },
                     [&app](int step, bool coarse) { app.history().set_tempo(app.project().tempo + step * (coarse ? 10 : 1)); }});
+  // Time signature: Left/Right walks through them all in order (1/1, 1/2, 1/4, 1/8, 1/16, 2/1 ...
+  // 16/16), R + Left/Right a top number at a time, keeping the bottom one. Notes stay where they
+  // are in time; only the bars change.
+  fields.push_back({"Time signature",
+                    [&app] {
+                      return std::to_string(app.project().time_sig_num) + "/" + std::to_string(app.project().time_sig_den);
+                    },
+                    [&app](int step, bool coarse) {
+                      const Project& p = app.project();
+                      const int n = int(sizeof kTimeSigDens / sizeof kTimeSigDens[0]);
+                      int d = 0;
+                      while (d < n - 1 && kTimeSigDens[d] != p.time_sig_den) ++d;
+                      int i = (p.time_sig_num - 1) * n + d + step * (coarse ? n : 1);
+                      i = std::max(coarse ? d : 0, std::min(kTimeSigNumMax * n - (coarse ? n - d : 1), i));
+                      app.history().set_time_signature(i / n + 1, kTimeSigDens[i % n]);
+                    }});
+  // Swing: every second 16th (or 8th) later; tracks can have their own on the sound page.
+  fields.push_back({"Swing", [&app] { return swing_label(app.project().swing); },
+                    [&app](int step, bool coarse) {
+                      app.history().set_swing(app.project().swing + step * (coarse ? 5 : 1), app.project().swing_grid);
+                    }});
+  fields.push_back({"Swing on", [&app] { return std::string(swing_grid_name(app.project().swing_grid)); },
+                    [&app](int, bool) {
+                      const SwingGrid g = app.project().swing_grid == SwingGrid::Eighths ? SwingGrid::Sixteenths : SwingGrid::Eighths;
+                      app.history().set_swing(app.project().swing, g);
+                    }});
   fields.push_back({"Key", [&app] { return std::string(key_name(app.project().key)); },
                     [&app](int step, bool) { app.history().set_key_scale(app.project().key + step + 12, app.project().scale); }});
   fields.push_back({"Scale", [&app] { return std::string(scale_name(app.project().scale)); },
@@ -233,6 +280,7 @@ void ArrangementView::open_main_menu() {
   fields.push_back({"New song names", [&app] { return std::string(app.auto_names() ? "Made up" : "Untitled"); },
                     [&app](int, bool) { app.set_auto_names(!app.auto_names()); }});
   app.add_output_boost_field(fields);
+  app.add_battery_field(fields);
   if (!app.platform().system_sets_audio_buffer())
     fields.push_back({"Audio buffer", [&app] { return app.audio_buffer_text(); },
                       [&app](int, bool) { app.set_safe_audio(!app.safe_audio()); }});
@@ -271,13 +319,16 @@ void ArrangementView::handle_input() {
 
   const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
   std::vector<Placement> arr = p.tracks[size_t(track)].arrangement;
+  if (!in.held(kA) && !in.held(kB)) edge_bar_ = -1;
+  auto last_bar = [this](const Placement& pl) { return int((pl.start + pl.length - 1) / bar_ticks()); };
 
   // A: create or select; held: resize (or change engine on the header).
   if (in.pressed(kA)) {
     a_used_ = false;
+    a_clip_ = 0;
     h.begin_gesture();
     if (cursor_bar_ >= 0 && pi < 0) {
-      h.add_clip(track, kBar, cursor_bar_ * kBar);
+      h.add_clip(track, bar_ticks(), cursor_bar_ * bar_ticks());
       app_.message("New clip");
     }
   }
@@ -286,28 +337,40 @@ void ArrangementView::handle_input() {
     if (step && cursor_bar_ < 0) {
       app_.step_sound(track, step);
       a_used_ = true;
-    } else if (step && pi >= 0) {
+    }
+    if (pi >= 0 && a_clip_ == 0) {  // the hold's first moment on a clip: how it was
+      const Placement& pl = arr[size_t(pi)];
+      if (const Clip* c = p.find_clip(pl.clip_id)) {
+        a_clip_ = c->id;
+        a_loop_ = c->length;
+        a_length_ = pl.length;
+        a_offset_ = pl.offset;
+      }
+    }
+    bool changed = false;
+    if (step && pi >= 0) {
       Placement& pl = arr[size_t(pi)];
-      Tick len = std::max(kBar, pl.length + step * kBar);
+      Tick len = std::max(bar_ticks(), pl.length + step * bar_ticks());
       // Don't run into the next clip.
       for (const Placement& o : arr)
         if (o.start > pl.start) len = std::min(len, o.start - pl.start);
       pl.length = len;
       h.set_arrangement(track, arr);
-      a_used_ = true;
+      changed = true;
+      edge_bar_ = last_bar(pl);
+      moved = true;
     }
-    // Y: no repeats. The clip's loop becomes as long as the placement plays it (its notes stay
-    // where they are; a longer loop has empty bars at its end, a shorter one hides later notes).
-    // Every placement of the clip plays the new loop.
-    if (in.pressed(kY) && pi >= 0) {
-      const Placement& pl = arr[size_t(pi)];
-      if (const Clip* c = p.find_clip(pl.clip_id)) {
+    if ((in.pressed(kY) || in.released(kY)) && pi >= 0) changed = true;
+    if (changed && a_clip_) {
+      // The loop: with Y held, as it was, so a longer clip repeats it; without, grown to what the
+      // clip plays when it's longer than it was and wasn't repeating (see grow_loop()).
+      const Tick plays = a_offset_ + arr[size_t(pi)].length;
+      const bool repeated = a_offset_ + a_length_ > a_loop_;
+      const Tick loop = in.held(kY) || repeated ? a_loop_ : std::max(a_loop_, plays);
+      if (const Clip* c = p.find_clip(a_clip_); c && c->length != loop) {
         Clip copy = *c;
-        copy.length = pl.offset + pl.length;
-        if (copy.length != c->length) h.change_clip(copy);
-        char b[64];
-        std::snprintf(b, sizeof b, "Loop %g bars: no repeats", double(copy.length) / kBar);
-        app_.message(b);
+        copy.length = loop;
+        h.change_clip(copy);
       }
       a_used_ = true;
     }
@@ -330,7 +393,7 @@ void ArrangementView::handle_input() {
     int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
     if (step) {
       Placement moved_pl = arr[size_t(pi)];
-      Tick start = moved_pl.start + step * kBar;
+      Tick start = moved_pl.start + step * bar_ticks();
       bool clear = start >= 0;
       for (size_t i = 0; i < arr.size() && clear; ++i)
         if (int(i) != pi && start < arr[i].start + arr[i].length && arr[i].start < start + moved_pl.length)
@@ -341,6 +404,8 @@ void ArrangementView::handle_input() {
         cursor_bar_ += step;
         moved = true;
       }
+      // The end it's moving towards in view.
+      edge_bar_ = step > 0 ? last_bar(arr[size_t(pi)]) : int(arr[size_t(pi)].start / bar_ticks());
       b_used_ = true;
     }
   }
@@ -373,8 +438,8 @@ void ArrangementView::handle_input() {
       const int i = bar >= 0 ? placement_at(t, bar) : -1;
       if (i < 0) return false;
       const Placement& pl = p.tracks[size_t(t)].arrangement[size_t(i)];
-      first = int(pl.start / kBar);
-      end = int((pl.start + pl.length + kBar - 1) / kBar);  // the first bar after it
+      first = int(pl.start / bar_ticks());
+      end = int((pl.start + pl.length + bar_ticks() - 1) / bar_ticks());  // the first bar after it
       return true;
     };
     int first = 0, end = 0;
@@ -418,7 +483,7 @@ bool ArrangementView::duplicate(int track, int pi) {
     }
   arr.push_back(copy);
   app_.history().set_arrangement(track, arr);
-  cursor_bar_ = int(copy.start / kBar);
+  cursor_bar_ = int(copy.start / bar_ticks());
   app_.message("Duplicated (linked)");
   return true;
 }
@@ -430,10 +495,56 @@ void ArrangementView::remove(int track, int pi) {
   app_.message_undoable("Clip removed");
 }
 
+void ArrangementView::drag_to(const Layout& l, int x) {
+  EditHistory& h = app_.history();
+  const Rect content = app_.content_rect();
+  if (drag_track_ < 0 || drag_track_ >= int(app_.project().tracks.size())) return;
+  // Whole bars from where it was taken hold of, counting the bars the view has scrolled since.
+  const int bars = int(std::floor(float(x - drag_x0_) / l.bar_w + 0.5f)) + scroll_bar_ - drag_scroll0_;
+  std::vector<Placement> arr = app_.project().tracks[size_t(drag_track_)].arrangement;
+  auto it = std::find_if(arr.begin(), arr.end(), [&](const Placement& p) { return p.start == drag_start_; });
+  if (it == arr.end()) return;
+  if (drag_ == Drag::Resize) {
+    Tick len = std::max(bar_ticks(), orig_length_ + bars * bar_ticks());
+    for (const Placement& o : arr)
+      if (o.start > it->start) len = std::min(len, o.start - it->start);
+    if (len == it->length) return;
+    const Tick old = it->length;
+    it->length = len;
+    h.set_arrangement(drag_track_, arr);
+    grow_loop(h, app_.project(), *it, old);
+  } else {
+    const Tick start = std::max<Tick>(0, orig_start_ + bars * bar_ticks());
+    if (start == it->start) return;
+    for (const Placement& o : arr)
+      if (&o != &*it && start < o.start + o.length && o.start < start + it->length) return;  // no room
+    cursor_bar_ += int((start - it->start) / bar_ticks());
+    it->start = drag_start_ = start;
+    h.set_arrangement(drag_track_, arr);
+  }
+  follow_cursor();
+  app_.invalidate(content);
+}
+
 void ArrangementView::tick() {
   const Layout l = layout();
+  // A clip dragged to (or past) either side of the bars: the view scrolls a bar at a time while it's
+  // held there, and the clip goes with it.
+  if (drag_ == Drag::Move || drag_ == Drag::Resize) {
+    const int zone = std::max(int(app_.u(12)), l.bar_w / 3);
+    const int dir = drag_x_ >= l.grid.right() - zone ? 1 : drag_x_ < l.grid.x + zone && scroll_bar_ > 0 ? -1 : 0;
+    const uint64_t now = app_.platform().micros();
+    if (!dir) {
+      edge_scroll_us_ = now;
+    } else if (now - edge_scroll_us_ >= 150000) {
+      edge_scroll_us_ = now;
+      scroll_bar_ = std::max(0, std::min(9999, scroll_bar_ + dir));
+      app_.invalidate(app_.content_rect());
+      drag_to(l, drag_x_);
+    }
+  }
   int x = -1;
-  if (app_.engine().playing()) x = bar_x(l, double(app_.engine().position()) / kBar);
+  if (app_.engine().playing()) x = bar_x(l, double(app_.engine().position()) / bar_ticks());
   if (x != last_playhead_x_) {
     const int w = int(app_.u(6)) + 2;  // the line, and the marker in the ruler (5 points each side)
     if (last_playhead_x_ >= 0) app_.invalidate(Rect{last_playhead_x_ - w, l.ruler.y, 2 * w + 1, l.ruler.h + l.grid.h});
@@ -444,8 +555,11 @@ void ArrangementView::tick() {
 
 std::vector<Hint> ArrangementView::hints() const {
   const InputTracker& in = app_.input();
-  if (in.held(kA)) return cursor_bar_ < 0 ? std::vector<Hint>{{"Left/Right", "engine"}}
-                                          : std::vector<Hint>{{"Left/Right", "clip length"}, {"Y", "no repeat"}};
+  if (in.held(kA)) {
+    if (cursor_bar_ < 0) return {{"Left/Right", "engine"}};
+    if (in.held(kY)) return {{"Left/Right", "repeat"}};
+    return {{"Left/Right", "length"}, {"Y", "repeat"}};
+  }
   if (in.held(kB)) return {{"Left/Right", "move clip"}, {"release", "delete"}};
   if (in.held(kL) || in.held(kR)) return {{"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
   if (cursor_bar_ < 0) return {{"A", "sound"}, {"A+Left/Right", "engine"}, {"X", "track settings"}, {"Select+Right", "roll"}};
@@ -481,7 +595,7 @@ void ArrangementView::draw(Canvas& c) {
   c.fill(Rect{content.x, l.ruler.bottom() - line, content.w, line}, th.text);
 
   // Rows.
-  const Tick loop_end = std::max(kBar, p.song_end());
+  const Tick loop_end = std::max(bar_ticks(), p.song_end());
   for (int row = 0; ; ++row) {
     const int t = top_track_ + row;
     const int y = l.grid.y + row * l.row_h;
@@ -532,7 +646,7 @@ void ArrangementView::draw(Canvas& c) {
     const Rect saved_clip = c.clip();
     c.set_clip(saved_clip.intersect(lane));
     for (const Placement& pl : tr.arrangement) {
-      int x0 = bar_x(l, double(pl.start) / kBar), x1 = bar_x(l, double(pl.start + pl.length) / kBar);
+      int x0 = bar_x(l, double(pl.start) / bar_ticks()), x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks());
       if (x1 < lane.x || x0 > lane.right()) continue;
       Rect block{x0 + 1, y + int(app_.u(4)), x1 - x0 - 2, l.row_h - int(app_.u(8))};
       c.fill(block, fill);
@@ -567,7 +681,7 @@ void ArrangementView::draw(Canvas& c) {
     c.set_clip(saved_clip);
   }
   // Song end marker.
-  int ex = bar_x(l, double(loop_end) / kBar);
+  int ex = bar_x(l, double(loop_end) / bar_ticks());
   if (ex > l.grid.x && ex < l.grid.right()) c.vline(ex, l.grid.y, l.grid.bottom(), th.grid_bar);
 
   // The headers lie on the lanes like a sheet: a soft shadow over the lanes' edge.
@@ -584,7 +698,7 @@ void ArrangementView::draw(Canvas& c) {
     const int pi = cursor_bar_ >= 0 ? placement_at(app_.track(), cursor_bar_) : -1;
     if (pi >= 0) {
       const Placement& pl = p.tracks[size_t(app_.track())].arrangement[size_t(pi)];
-      int x0 = bar_x(l, double(pl.start) / kBar), x1 = bar_x(l, double(pl.start + pl.length) / kBar);
+      int x0 = bar_x(l, double(pl.start) / bar_ticks()), x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks());
       cur = Rect{x0 + 1, cur.y, x1 - x0 - 2, cur.h};
     }
     // A clip that starts before the view: its corners stop at the grid's edge.
@@ -596,7 +710,7 @@ void ArrangementView::draw(Canvas& c) {
 
   // Playhead: an ink line with a marker in the ruler.
   if (app_.engine().playing()) {
-    int x = bar_x(l, double(app_.engine().position()) / kBar);
+    int x = bar_x(l, double(app_.engine().position()) / bar_ticks());
     if (x >= l.grid.x && x < l.grid.right()) {
       c.fill(Rect{x, l.ruler.y + int(app_.u(2)), line, l.ruler.h + l.grid.h - int(app_.u(2))}, th.playhead_line);
       draw_marker(c, x, l.ruler.y + int(app_.u(15)), int(app_.u(5)), th.playhead_line);
@@ -673,7 +787,7 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                       if (i < 0) return std::string("-");
                       const Tick len = app.project().tracks[size_t(track)].arrangement[size_t(i)].length;
                       char b[24];
-                      std::snprintf(b, sizeof b, "%g bar%s", double(len) / kBar, len == kBar ? "" : "s");
+                      std::snprintf(b, sizeof b, "%g bar%s", double(len) / app.project().bar_ticks(), len == app.project().bar_ticks() ? "" : "s");
                       return std::string(b);
                     },
                     [&app, track, start, find](int step, bool) {
@@ -681,11 +795,41 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                       if (i < 0) return;
                       std::vector<Placement> arr = app.project().tracks[size_t(track)].arrangement;
                       Placement& pl = arr[size_t(i)];
-                      Tick len = std::max(kBar, pl.length + step * kBar);
+                      const Tick old = pl.length;
+                      Tick len = std::max(app.project().bar_ticks(), pl.length + step * app.project().bar_ticks());
                       for (const Placement& o : arr)
                         if (o.start > pl.start) len = std::min(len, o.start - pl.start);
                       pl.length = len;
+                      app.history().begin_group();
                       app.history().set_arrangement(track, arr);
+                      grow_loop(app.history(), app.project(), pl, old);
+                      app.history().end_group();
+                    }});
+  // The clip's loop made as long as this placement plays it (its notes stay where they are; a longer
+  // loop has empty bars at its end, a shorter one hides later notes): after shrinking a clip, or to
+  // stop one repeating. Every placement of the clip plays the new loop.
+  fields.push_back({"Fit loop",
+                    [&app, track, start, find] {
+                      const int i = find(start);
+                      if (i < 0) return std::string("-");
+                      const Placement& pl = app.project().tracks[size_t(track)].arrangement[size_t(i)];
+                      const Clip* c = app.project().find_clip(pl.clip_id);
+                      if (!c || c->length == pl.offset + pl.length) return std::string("fits");
+                      return std::string("press A");
+                    },
+                    nullptr,
+                    [&app, track, start, find] {
+                      const int i = find(start);
+                      if (i < 0) return;
+                      const Placement& pl = app.project().tracks[size_t(track)].arrangement[size_t(i)];
+                      const Clip* c = app.project().find_clip(pl.clip_id);
+                      if (!c) return;
+                      Clip copy = *c;
+                      copy.length = pl.offset + pl.length;
+                      if (copy.length != c->length) app.history().change_clip(copy);
+                      char b[64];
+                      std::snprintf(b, sizeof b, "Loop %g bar%s", double(copy.length) / app.project().bar_ticks(), copy.length == app.project().bar_ticks() ? "" : "s");
+                      app.message(b);
                     }});
   fields.push_back({"Duplicate (linked)", [] { return std::string("press A"); }, nullptr, [this, &app, track, start, find] {
                       const int i = find(start);
@@ -695,7 +839,7 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
   fields.push_back({"Copy", [] { return std::string("press A"); }, nullptr, [this, &app, track, start] {
                       app.close_inspector();
                       app.set_track(track);
-                      cursor_bar_ = int(start / kBar);
+                      cursor_bar_ = int(start / bar_ticks());
                       copy();
                     }});
   fields.push_back({"Delete", [] { return std::string("press A"); }, nullptr, [this, &app, track, start, find] {
@@ -713,7 +857,7 @@ void ArrangementView::open_bar_menu(int track, int bar) {
   fields.push_back({"New clip", [] { return std::string("press A"); }, nullptr, [this, &app, track, bar] {
                       app.close_inspector();
                       if (placement_at(track, bar) >= 0) return;
-                      app.history().add_clip(track, kBar, bar * kBar);
+                      app.history().add_clip(track, bar_ticks(), bar * bar_ticks());
                       app.message("New clip");
                       follow_cursor();
                     }});
@@ -744,7 +888,7 @@ void ArrangementView::pointer(const Gesture& g) {
   // Whether a point is on the right end of a placement (to change its length): a finger reaches
   // further, but never more than a third of the way along it.
   auto at_end = [&](const Placement& pl, int x, bool touch) {
-    const int x1 = bar_x(l, double(pl.start + pl.length) / kBar), x0 = bar_x(l, double(pl.start) / kBar);
+    const int x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks()), x0 = bar_x(l, double(pl.start) / bar_ticks());
     const int reach = std::min(int(app_.u(touch ? 14 : 6)), (x1 - x0) / 3);
     return x >= x1 - reach;
   };
@@ -803,7 +947,7 @@ void ArrangementView::pointer(const Gesture& g) {
         return;
       }
       begin_group();
-      h.add_clip(t, kBar, bar * kBar);
+      h.add_clip(t, bar_ticks(), bar * bar_ticks());
       app_.message("New clip");
       follow_cursor();
       const int ni = placement_at(t, bar);
@@ -814,7 +958,7 @@ void ArrangementView::pointer(const Gesture& g) {
       if (pressed_empty_) {
         const int t = track_at(l, g.y), bar = bar_at(l, g.x);
         if (t >= 0 && bar >= 0 && placement_at(t, bar) < 0) {
-          h.add_clip(t, kBar, bar * kBar);
+          h.add_clip(t, bar_ticks(), bar * bar_ticks());
           app_.message("New clip");
           follow_cursor();
           app_.invalidate(content);
@@ -840,6 +984,9 @@ void ArrangementView::pointer(const Gesture& g) {
       if (!content.contains(g.start_x, g.start_y)) return;
       if (grabbed_) {
         drag_ = grabbed_end_ ? Drag::Resize : Drag::Move;
+        drag_x0_ = drag_x_ = g.start_x;
+        drag_scroll0_ = scroll_bar_;
+        edge_scroll_us_ = app_.platform().micros();
         begin_group();
       } else if (g.touch() || l.headers.contains(g.start_x, g.start_y)) {
         drag_ = Drag::Scroll;
@@ -848,30 +995,8 @@ void ArrangementView::pointer(const Gesture& g) {
     case Gesture::Drag: {
       if (drag_ == Drag::Scroll) return scroll_by(l, -float(g.dy) / l.row_h, -float(g.dx) / l.bar_w);
       if (drag_ != Drag::Move && drag_ != Drag::Resize) return;
-      if (drag_track_ < 0 || drag_track_ >= int(app_.project().tracks.size())) return;
-      // Whole bars from where it was taken hold of.
-      const int bars = int(std::floor(float(g.x - g.start_x) / l.bar_w + 0.5f));
-      std::vector<Placement> arr = app_.project().tracks[size_t(drag_track_)].arrangement;
-      auto it = std::find_if(arr.begin(), arr.end(), [&](const Placement& p) { return p.start == drag_start_; });
-      if (it == arr.end()) return;
-      if (drag_ == Drag::Resize) {
-        Tick len = std::max(kBar, orig_length_ + bars * kBar);
-        for (const Placement& o : arr)
-          if (o.start > it->start) len = std::min(len, o.start - it->start);
-        if (len == it->length) return;
-        it->length = len;
-      } else {
-        const Tick start = std::max<Tick>(0, orig_start_ + bars * kBar);
-        if (start == it->start) return;
-        for (const Placement& o : arr)
-          if (&o != &*it && start < o.start + o.length && o.start < start + it->length) return;  // no room
-        cursor_bar_ += int((start - it->start) / kBar);
-        it->start = drag_start_ = start;
-      }
-      h.set_arrangement(drag_track_, arr);
-      follow_cursor();
-      app_.invalidate(content);
-      return;
+      drag_x_ = g.x;
+      return drag_to(l, g.x);
     }
     case Gesture::DragEnd:
     case Gesture::Cancel:

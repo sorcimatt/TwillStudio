@@ -27,6 +27,13 @@ class NullPlatform : public Platform {
     ++sleeps;
     return true;
   }
+  // The battery a test says it has (none, to start with) and how often the app asked about it.
+  PowerInfo power;
+  int power_asks = 0;
+  PowerInfo power_info() override {
+    ++power_asks;
+    return power;
+  }
   // Time stands still unless advanced, so key repeat in tests is deterministic.
   void advance_ms(uint64_t ms) { now_us_ += ms * 1000; }
   std::map<std::string, std::vector<uint8_t>> files;

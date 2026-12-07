@@ -1,6 +1,7 @@
 // What the app needs from a platform. Each port (SDL2, headless, later web and mobile) implements
 // this; nothing outside src/platform/ includes OS or SDL headers.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -61,6 +62,18 @@ using AudioCallback = void (*)(void* user, float* out, int frames);
 struct AudioInfo {
   int sample_rate = 0;
   int block_frames = 0;  // frames per callback, as granted by the device
+};
+
+// The battery, as far as the system says. `present` is false where there's none (a desktop, the
+// browser) or the system doesn't report one; the app then shows nothing.
+struct PowerInfo {
+  bool present = false;
+  int percent = -1;  // 0 to 100; -1 if unknown
+  bool charging = false;
+  bool operator==(const PowerInfo& o) const {
+    return present == o.present && percent == o.percent && charging == o.charging;
+  }
+  bool operator!=(const PowerInfo& o) const { return !(*this == o); }
 };
 
 class Platform {
@@ -164,6 +177,10 @@ class Platform {
   // mute or go to sleep for want of button presses. Called when it changes.
   virtual void keep_awake(bool) {}
 
+  // The battery's charge, for the top bar's readout. A few small file reads, so cheap; the app asks
+  // every few seconds while the readout is on, and not at all while it's off.
+  virtual PowerInfo power_info() { return {}; }
+
   // True where the shortest audio buffer is known to drop out now and then, so the app should
   // start with the longer one unless the user chose otherwise: handhelds whose sound goes through
   // PipeWire (KNULLI on the TrimUI Brick Pro clicks a few times every 10 minutes at 512 frames).
@@ -180,9 +197,19 @@ class Platform {
   virtual int max_voices() const = 0;
   // How many of them may play the macro oscillator at once; 0: all of them.
   virtual int max_synth_voices() const { return 0; }
+  // Helper threads rendering voices beside the audio thread (Engine::start_workers), and how each
+  // sets its own priority: real-time just below the audio thread while that is real-time, as any
+  // thread when it isn't (a helper waiting for work must never keep the audio thread off its core).
+  // audio_real_time() says which the audio thread is now. None by default.
+  virtual int audio_helper_threads() const { return 0; }
+  using HelperPriority = void (*)(bool real_time);
+  virtual HelperPriority audio_helper_priority() const { return nullptr; }
+  const std::atomic<bool>* audio_real_time() const { return &audio_real_time_; }
 
   virtual uint64_t micros() const = 0;
   virtual void log(const char* fmt, ...) = 0;
+ protected:
+  std::atomic<bool> audio_real_time_{false};  // the audio thread's scheduling, for audio_real_time()
 };
 
 }  // namespace twill

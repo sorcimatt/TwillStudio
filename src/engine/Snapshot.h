@@ -101,6 +101,7 @@ struct SnapTrack {
   float level = 0.8f, pan = 0;
   float send_chorus = 0, send_delay = 0, send_reverb = 0;
   int timing_ms = 0;  // Track::timing_ms
+  int swing = kSwingStraight;  // the track's own or the song's (Track::swing)
   Modulator mods[kModulators];
   int midi_channel = 0;
   int midi_cc[2] = {1, 74};
@@ -115,6 +116,8 @@ struct Snapshot {
   uint64_t revision = 0;  // the EditHistory revision it was built from
   float tempo = 120;
   float bar_beats = 4;  // a bar's length in beats (the delay's longest time)
+  Tick bar_ticks = 4 * kTicksPerQuarter;  // the same in ticks (swing starts its pairs at each bar)
+  Tick swing_unit = kTicksPerQuarter / 4;  // the swing grid's step
   bool midi_clock_out = false;  // 24 clocks a beat, with start and stop, while playing
   bool loop = false;
   Tick loop_start = 0, loop_end = 0;

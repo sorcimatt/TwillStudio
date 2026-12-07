@@ -113,6 +113,26 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     change([=](Track& tr) { tr.timing_ms = std::max(-kTimingMs, std::min(kTimingMs, tr.timing_ms + step * (coarse ? 10 : 1))); });
   };
   timing.reset = [change] { change([](Track& tr) { tr.timing_ms = 0; }); };
+  // The track's own swing, or the song's (set in the main menu). Left of Off is the song's.
+  Row swing;
+  swing.label = "Swing";
+  swing.value = [&app, track] {
+    const int s = app.project().tracks[size_t(track)].swing;
+    return s == kSwingSong ? "Song's (" + swing_label(app.project().swing) + ")" : track_swing_label(s);
+  };
+  swing.fraction = [&app, track] {
+    const int s = app.project().tracks[size_t(track)].swing;
+    return s == kSwingSong ? -1.0f : (s - kSwingStraight) / float(kSwingMax - kSwingStraight);
+  };
+  swing.adjust = [change](int step, bool coarse) {
+    change([=](Track& tr) {
+      // Song's, then Off (50) up to the most.
+      int v = tr.swing == kSwingSong ? kSwingStraight - 1 : tr.swing;
+      v = std::max(kSwingStraight - 1, std::min(kSwingMax, v + step * (coarse ? 5 : 1)));
+      tr.swing = v < kSwingStraight ? kSwingSong : v;
+    });
+  };
+  swing.reset = [change] { change([](Track& tr) { tr.swing = kSwingSong; }); };
 
   // The sound by name, chosen from lists by kind (the sound picker): the easy way in.
   Row sound;
@@ -239,6 +259,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       out.push_back(cc);
     }
     out.push_back(timing);
+    out.push_back(swing);
     Row devices;
     devices.label = "Devices";
     devices.value = [&app] { return app.platform().midi() ? app.platform().midi()->describe() : std::string("none"); };
@@ -532,6 +553,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   };
   out.push_back(voices);
   out.push_back(timing);
+  out.push_back(swing);
 
   // Modulators.
   const std::vector<ParamId> dests = mod_destinations(t.instrument);

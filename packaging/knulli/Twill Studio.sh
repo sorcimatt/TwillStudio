@@ -3,10 +3,12 @@
 # /userdata/roms/ports/ next to the twill/ folder, which holds the program and everything the app
 # saves: the same folder and file names as PortMaster's package, so either one updates the other.
 cd "$(dirname "$0")/twill" || exit 1
-exec > log.txt 2>&1
+# The log is written in memory while Twill runs and copied to twill/log.txt when it ends. On the
+# original TrimUI Brick, writing it to the card's exFAT partition (a FUSE file system) while Twill
+# sets up its graphics froze the whole device; songs and settings are written later, safely.
+LOG=/tmp/twill-log.txt
+exec > "$LOG" 2>&1
 echo "Twill Studio for KNULLI, $(date 2>/dev/null); $(cat /usr/share/knulli/knulli.version /usr/share/batocera/batocera.version 2>/dev/null | head -n1); $(cat /proc/device-tree/model 2>/dev/null | tr -d '\0')"
-# On the card now, not later: if Twill hangs and the power is held down, the log still has this.
-sync
 
 # No helper watches for Select + Start here, as PortMaster's does, so Twill does.
 export TWILL_SELECT_START_QUITS=1
@@ -31,6 +33,7 @@ set_governor() {
 restore() {
   [ -n "$GOV" ] && set_governor "$GOV"
   rm -f "$PAUSE" /tmp/twill.aarch64
+  cp "$LOG" log.txt 2>/dev/null
 }
 trap restore EXIT
 trap 'exit 1' INT TERM HUP QUIT
@@ -46,3 +49,4 @@ if [ ! -x "$app" ]; then
 fi
 "$app"
 echo "exited: $?"
+# (The trap above copies the log to the card.)

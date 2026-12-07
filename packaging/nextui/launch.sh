@@ -39,6 +39,9 @@ for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performa
 echo 1 > /tmp/stay_awake 2>/dev/null
 echo 1 > /tmp/stay_alive 2>/dev/null
 
+# Select + Start quits as well as Menu + Start, as on KNULLI and muOS: no helper watches for it here.
+export TWILL_SELECT_START_QUITS=1
+
 # Recording samples from a USB input (a synth, a mic, an interface): Twill reads the card itself.
 export TWILL_CAPTURE=1
 

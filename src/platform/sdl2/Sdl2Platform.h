@@ -54,6 +54,8 @@ class Sdl2Platform : public Platform {
   int max_tracks() const override { return 8; }
   int max_voices() const override { return handheld_ ? 32 : 64; }
   int max_synth_voices() const override { return handheld_ ? 16 : 0; }
+  int audio_helper_threads() const override;
+  HelperPriority audio_helper_priority() const override;
 
   bool read_file(const char* path, std::vector<uint8_t>& out) override;
   bool write_file(const char* path, const std::vector<uint8_t>& data) override;
@@ -63,6 +65,7 @@ class Sdl2Platform : public Platform {
   std::string data_dir() const override { return data_dir_; }
   MidiPort* midi() override { return midi_.get(); }
   void keep_awake(bool on) override;
+  PowerInfo power_info() override;
   bool prefers_long_audio_buffer() const override;
   bool can_quit() const override;
   bool keyboard_labels() const override { return !handheld_ && keyboard_last_; }

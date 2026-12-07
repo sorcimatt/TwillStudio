@@ -8,7 +8,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 9, kTrakVersion = 13, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 10, kTrakVersion = 14, kClipVersion = 2;
 
 class Writer {
  public:
@@ -124,6 +124,8 @@ std::vector<uint8_t> save_project(const Project& p) {
   w.u8(p.mix.limiter);  // version 6
   w.u8(p.mix.reverb_lofi);  // version 7
   w.f32(p.mix.delay_width);  // version 8
+  w.u8(uint8_t(p.swing));  // version 10
+  w.u8(uint8_t(p.swing_grid));
   w.end_chunk(c);
 
   for (const Track& t : p.tracks) {
@@ -191,6 +193,7 @@ std::vector<uint8_t> save_project(const Project& p) {
     for (const KitSlot& k : t.sampler.kit)                   // version 12
       for (float v : {k.send_chorus, k.send_delay, k.send_reverb}) w.f32(v);
     w.i32(t.timing_ms);                                      // version 13
+    w.u8(t.swing == kSwingSong ? 255 : uint8_t(t.swing));  // version 14: 255 the song's
     w.end_chunk(c);
   }
   // A track's own DX7 bank (Track::fm_bank): a chunk of its own (FMBK), which builds that don't
@@ -321,8 +324,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       proj_version = version;
       p.name = r.str();
       p.tempo = r.f32();
-      p.time_sig_num = r.u8();
-      p.time_sig_den = r.u8();
+      {
+        // A file from elsewhere can say anything; bars must stay a whole number of ticks.
+        const int num = r.u8(), den = r.u8();
+        p.set_time_signature(num, den);
+      }
       p.loop = r.u8() != 0;
       p.loop_start = r.i32();
       p.loop_end = r.i32();
@@ -344,6 +350,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 6) p.mix.limiter = r.u8() != 0;
       if (version >= 7) p.mix.reverb_lofi = r.u8() != 0;
       p.mix.delay_width = version >= 8 ? std::max(0.0f, std::min(1.0f, r.f32())) : 1.0f;
+      if (version >= 10) {
+        p.swing = std::max(kSwingStraight, std::min(kSwingMax, int(r.u8())));
+        p.swing_grid = r.u8() == 1 ? SwingGrid::Eighths : SwingGrid::Sixteenths;
+      }
       have_proj = true;
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       Track t;
@@ -427,6 +437,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         for (KitSlot& k : t.sampler.kit)
           for (float* v : {&k.send_chorus, &k.send_delay, &k.send_reverb}) *v = std::max(0.0f, std::min(1.0f, r.f32()));
       if (version >= 13) t.timing_ms = std::max(-kTimingMs, std::min(kTimingMs, int(r.i32())));
+      if (version >= 14) {
+        const int s = r.u8();
+        t.swing = s == 255 ? kSwingSong : std::max(kSwingStraight, std::min(kSwingMax, s));
+      }
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0) {
       Clip cl;

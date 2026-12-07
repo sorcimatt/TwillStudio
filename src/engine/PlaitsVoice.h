@@ -43,8 +43,9 @@ class PlaitsVoice {
   static constexpr int kSampleRate = 48000;
   static constexpr int kBlockSize = 12;  // Plaits renders in blocks of this many samples
   static const char* engine_name(int engine);
-  // The DSP draws noise from one generator shared by all voices. Seeding it makes renders repeat.
-  static void seed_random(uint32_t seed);
+  // The DSP's noise: each voice has its own generator (stmlib::Random, put in place while it renders),
+  // so it sounds the same whichever thread renders it. Seeding it makes renders repeat.
+  void seed_random(uint32_t seed) { rng_ = seed; }
 
   PlaitsVoice();
   ~PlaitsVoice();
@@ -86,6 +87,7 @@ class PlaitsVoice {
   float arp_pos_ = 0;           // samples since the arpeggio's last step
   float chip_env_ = 0;          // the chiptune engine's level under the low-pass gate setting
   bool chip_attack_ = false;    // rising to full after a trigger
+  uint32_t rng_ = 0x21;         // this voice's noise generator (see seed_random)
 };
 
 }  // namespace twill

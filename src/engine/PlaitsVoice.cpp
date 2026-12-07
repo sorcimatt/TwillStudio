@@ -31,8 +31,6 @@ const char* PlaitsVoice::engine_name(int engine) {
   return engine >= 0 && engine < kNumEngines ? kEngineNames[engine] : "?";
 }
 
-void PlaitsVoice::seed_random(uint32_t seed) { stmlib::Random::Seed(seed); }
-
 PlaitsVoice::PlaitsVoice() {
   // Start from zeroed memory: parts of the DSP read state before writing it, and leftover bytes
   // from earlier allocations would otherwise leak faintly into the sound (and make renders differ
@@ -105,7 +103,9 @@ void PlaitsVoice::render_block(const MacroParams& p) {
   }
 
   plaits::Voice::Frame frames[kBlockSize];
+  stmlib::Random::Seed(rng_);  // this voice's generator, on this thread
   voice_->Render(patch, mod, frames, kBlockSize);
+  rng_ = stmlib::Random::state();
   // Triggered, the chiptune engine makes its own envelope and passes the low-pass gate by, and that
   // envelope only shapes each arpeggio step (with the timbre amount; at 0 it holds): left alone a
   // note would never end. So under the gate setting the gate's part is played here: each trigger

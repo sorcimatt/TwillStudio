@@ -43,13 +43,19 @@ PROFILE=$(mktemp -d)
   --print-to-pdf="$OUT/$PDF" "file://$OUT/index.html" >/dev/null 2>&1 || true
 rm -rf "${PROFILE:?}"
 [ -s "$OUT/$PDF" ] || { echo "the browser made no PDF" >&2; exit 1; }
-# One page: a second means the sheet has grown too long for the paper. (Page objects are written
-# uncompressed; if none are found, the check can't tell.)
-PAGES=$(LC_ALL=C grep -a -c '/Type */Page[^s]' "$OUT/$PDF" || true)
-if [ "${PAGES:-0}" -gt 1 ]; then
-  echo "the PDF has $PAGES pages, not 1: trim the cheat sheet" >&2
-  exit 1
-elif [ "${PAGES:-0}" = 0 ]; then
-  echo "warning: couldn't count the PDF's pages" >&2
-fi
+# One page: a second means the sheet has grown too long for the paper. Chrome compresses its page
+# objects, so they are counted in the PDF's unpacked streams.
+PAGES=$(python3 - "$OUT/$PDF" <<'PY'
+import re, sys, zlib
+data = open(sys.argv[1], "rb").read()
+parts = [data]
+for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+    try:
+        parts.append(zlib.decompress(m.group(1)))
+    except zlib.error:
+        pass
+print(sum(len(re.findall(rb"/Type\s*/Page(?![s\w])", p)) for p in parts))
+PY
+)
+[ "$PAGES" = 1 ] || { echo "the PDF has $PAGES pages, not 1: trim the cheat sheet" >&2; exit 1; }
 echo "built $OUT (version $VERSION): index.html and $PDF"

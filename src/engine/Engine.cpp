@@ -85,14 +85,24 @@ Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique
     voices_.push_back(std::make_unique<Voice>());
     voices_.back()->tone.reset();
   }
+  jobs_.resize(voices_.size());
+  job_out_.resize(voices_.size());
   voice_zones_.reset(new std::atomic<int32_t>[voices_.size()]);
   for (size_t i = 0; i < voices_.size(); ++i) voice_zones_[i].store(-1);
-  // The DSP's noise comes from one generator shared by every voice; start it the same way every
-  // time, so a render is repeatable.
-  PlaitsVoice::seed_random(0x21);
+  // Each voice's noise generator starts the same way every time, so a render is repeatable, and
+  // differently from the others', so voices don't share their noise.
+  for (size_t i = 0; i < voices_.size(); ++i) voices_[i]->synth.seed_random(0x21u + uint32_t(i) * 0x9E3779B9u);
 }
 
 Engine::~Engine() {
+  if (!workers_.empty()) {
+    {
+      std::lock_guard<std::mutex> lock(wake_mutex_);
+      quit_workers_.store(true);
+    }
+    wake_.notify_all();
+    for (std::thread& w : workers_) w.join();
+  }
   Snapshot* s;
   while (incoming_.pop(s)) delete s;
   collect_garbage();
@@ -710,6 +720,18 @@ void Engine::schedule(double t0, double t1) {
 
 void Engine::schedule_track(int ti, double t0, double t1, double tps) {
   const SnapTrack& t = snap_->tracks[size_t(ti)];
+  // Swing: the notes that play in [t0, t1) are those whose places, swung, fall there; each one's
+  // end is swung too, so its length changes with it. The loop's ends stay put: a note swung past
+  // the end plays at it, before the wrap, and none from before the start plays after it.
+  const int swing = t.swing;
+  const Tick unit = snap_->swing_unit;
+  if (swing > kSwingStraight) {
+    const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
+    auto fixed = [&](double x) { return loop && (x == double(snap_->loop_start) || x == double(snap_->loop_end)); };
+    if (!fixed(t0)) t0 = unswing_tick(t0, swing, unit, snap_->bar_ticks);
+    if (!fixed(t1)) t1 = unswing_tick(t1, swing, unit, snap_->bar_ticks);
+    if (t1 <= t0) return;
+  }
   for (const SnapPlacement& pl : t.placements) {
     if (pl.start >= t1) break;  // placements are sorted by start
     double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
@@ -718,12 +740,25 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
     const double len = pl.clip->length;
     double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
     double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
-    for (auto& seg : segments) {
+    for (int k = 0; k < 2; ++k) {
+      const double* seg = segments[k];
       if (seg[1] <= seg[0]) continue;
       const auto& notes = pl.clip->notes;
       auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
                                  [](const Note& n, double s) { return n.start < s; });
-      for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
+      // The song position of clip time 0 in this segment.
+      const double origin = k == 0 ? a - la : a + (len - la);
+      for (; it != notes.end() && it->start < seg[1]; ++it) {
+        if (swing <= kSwingStraight) {
+          start_note(ti, *it, tps);
+          continue;
+        }
+        const double at = origin + it->start;
+        Note n = *it;
+        const Tick bar = snap_->bar_ticks;
+        n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit, bar) - swing_tick(at, swing, unit, bar)));
+        start_note(ti, n, tps);
+      }
     }
   }
 }
@@ -863,7 +898,7 @@ float lfo_value(LfoShape shape, float ph, float random) {
 }  // namespace
 
 float Engine::lfo_hz_now(const Modulator& m) const {
-  return m.sync ? float(tempo() / 60.0 / lfo_sync_beats(m.rate)) : lfo_hz(m.rate);
+  return m.sync ? float(tempo() / 60.0 / lfo_sync_beats(m.rate, snap_->bar_beats)) : lfo_hz(m.rate);
 }
 
 void Engine::update_track_lfos(bool playing) {
@@ -875,7 +910,7 @@ void Engine::update_track_lfos(bool playing) {
       float& ph = track_lfo_phase_[ti][i];
       const float before = ph;
       if (m.sync && playing) {  // where the song is in the cycle: lines up with the bars
-        const double cycle = lfo_sync_beats(m.rate) * kTicksPerQuarter;
+        const double cycle = lfo_sync_beats(m.rate, snap_->bar_beats) * kTicksPerQuarter;
         ph = float(tick_ / cycle - std::floor(tick_ / cycle));
       } else {
         ph += lfo_hz_now(m) * kSubBlock / float(kSampleRate);
@@ -929,10 +964,279 @@ void Engine::update_modulators(Voice& v, const SnapTrack& t) {
   }
 }
 
+// One voice's grid block (n samples): its sound after the track's level and pan, and its sends,
+// into `out`, for render_block to add up in voice order. Touches only the voice and `out`, and
+// reads what render_block set up for the block, so voices can render on several threads at once.
+void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float glide_step, VoiceOut& out) {
+  float main[kSubBlock], aux[kSubBlock], vl[kSubBlock], vr[kSubBlock];
+  const SnapTrack& t = snap_->tracks[size_t(v.track)];
+  const int tl = v.track < kMaxTracks ? v.track : 0;
+  Settings set = locked(t, v.note, lane_values_[tl], v.track < kMaxTracks ? lane_counts_[tl] : 0);
+  // Mixer automation: level and pan.
+  float track_level = t.level, track_pan = t.pan;
+  float send_c = t.send_chorus, send_d = t.send_delay, send_r = t.send_reverb;
+  for (int li = 0; v.track < kMaxTracks && li < lane_counts_[tl]; ++li) {
+    const LaneValue& lv = lane_values_[tl][li];
+    if (lv.id == kParamLevel) track_level = lv.value;
+    if (lv.id == kParamPan) track_pan = lv.value;
+    if (lv.id == kParamSendChorus) send_c = lv.value;
+    if (lv.id == kParamSendDelay) send_d = lv.value;
+    if (lv.id == kParamSendReverb) send_r = lv.value;
+  }
+  // A kit drum's own sends on top (zero for every other voice).
+  send_c = std::min(1.0f, send_c + v.send_add[0]);
+  send_d = std::min(1.0f, send_d + v.send_add[1]);
+  send_r = std::min(1.0f, send_r + v.send_add[2]);
+  float pitch_offset = 0;
+  for (int m = 0; m < kModulators; ++m) {
+    const Modulator& mod = t.mods[m];
+    if (mod.type == ModType::Off || mod.dest == kParamNone) continue;
+    const float amount = mod.depth * v.mod_out[m];
+    if (mod.dest == kParamPitch) {
+      pitch_offset += amount * 24;
+    } else if (const ParamInfo* info = param_info(mod.dest)) {
+      set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
+    }
+  }
+  if (grid_start) v.tone.set(set.tone, float(kSampleRate));
+  float env_from = 1, env_to = 1;
+  const bool use_adsr = v.instrument == InstrumentType::Sampler || set.tone.amp_mode == 1;
+  if (use_adsr && grid_start) {
+    env_from = v.env.advance(set.tone, kSubBlock, float(kSampleRate));
+    env_to = v.env.level();
+  } else if (use_adsr) {
+    env_from = env_to = v.env.level();
+  }
+  if (v.fade_per_block < 1) {  // a kit slot's decay, on top of the envelope
+    env_from *= v.fade;
+    if (grid_start) v.fade *= v.fade_per_block;
+    env_to *= v.fade;
+    if (v.fade < 0.001f) v.done = true;  // faded out: free it at the end of the grid block
+  }
+
+  if (v.instrument == InstrumentType::Macro) {
+    if (grid_start) v.glide_note += (v.pitch_target - v.glide_note) * glide_step;
+    MacroParams p = macro_params_for(set.macro, set.tone, v.glide_note + pitch_offset);
+    p.fm_bank = t.fm_bank;
+    // With the ADSR in charge the low-pass gate stays open and the envelope is applied here, as
+    // a plain amplifier: the gate's own slow closing would otherwise smooth the envelope away
+    // (a retriggered note's attack, for one, would be inaudible).
+    p.level = 1;
+    p.envelope = env_to;  // what the FM, timbre and morph amounts follow
+    p.arp_step = float(60.0 * kSampleRate / (tempo() * arp_steps_per_beat(set.macro.arp_rate)));
+    v.params = p;
+    v.synth.render(p, main, aux, n);
+    for (int i = 0; i < n; ++i) {
+      const float x = set.macro.output == MacroOutput::Main ? main[i]
+                      : set.macro.output == MacroOutput::Aux ? aux[i]
+                                                             : 0.5f * (main[i] + aux[i]);
+      const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
+      vl[i] = vr[i] = x * e;
+    }
+  } else {
+    v.inc = v.base_inc * (pitch_offset != 0 ? std::exp2(pitch_offset / 12.0) : 1.0);
+    render_sampler(v, vl, vr, n);
+    // The envelope, ramped across the block.
+    if (env_from == env_to) {
+      for (int i = 0; i < n; ++i) vl[i] *= env_to, vr[i] *= env_to;
+    } else {
+      const float step = (env_to - env_from) / float(n);
+      for (int i = 0; i < n; ++i) {
+        const float e = env_from + step * float(i + 1);
+        vl[i] *= e;
+        vr[i] *= e;
+      }
+    }
+  }
+  v.tone.process(vl, vr, n);
+  bool cut_done = false;
+  if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
+    for (int i = 0; i < n; ++i) {
+      const float g = float(std::max(0, v.cut_left - i - 1)) / float(kCutSamples);
+      vl[i] *= g;
+      vr[i] *= g;
+    }
+    v.cut_left = std::max(0, v.cut_left - n);
+    cut_done = v.cut_left == 0;
+  }
+
+  // Mix. The macro oscillator is mono: equal-power pan. Samples are stereo: balance, plus
+  // the kit slot's own pan.
+  float gl, gr;
+  if (v.instrument == InstrumentType::Macro) {
+    gl = std::cos((track_pan + 1) * 0.785398f);
+    gr = std::sin((track_pan + 1) * 0.785398f);
+  } else {
+    const float pan = std::max(-1.0f, std::min(1.0f, track_pan + v.pan));
+    gl = pan > 0 ? 1 - pan : 1;
+    gr = pan < 0 ? 1 + pan : 1;
+  }
+  gl *= track_level * v.gain;
+  gr *= track_level * v.gain;
+  float& peak = v.block_peak;
+  float meter = 0;
+  out.tl = tl;
+  out.sends = send_c != 0 || send_d != 0 || send_r != 0;
+  out.send_c = send_c, out.send_d = send_d, out.send_r = send_r;
+  for (int i = 0; i < n; ++i) {
+    const float l = vl[i] * gl, r = vr[i] * gr;
+    out.l[i] = l;
+    out.r[i] = r;
+    peak = std::max(peak, std::max(std::fabs(vl[i]), std::fabs(vr[i])));
+    meter = std::max(meter, std::max(std::fabs(l), std::fabs(r)));
+  }
+  out.meter = meter;
+
+  if (v.gate > 0) {
+    v.gate -= n;
+    if (v.gate <= 0) release(v);
+    else if (v.one_shot && grid_end && v.env.idle()) v.track = -1;  // choked or hit again: free
+  } else if (grid_end) {
+    v.quiet = peak < kQuietLevel ? v.quiet + 1 : 0;
+    bool finished;
+    if (v.instrument == InstrumentType::Sampler) finished = v.done || v.env.idle();
+    else if (use_adsr) finished = v.env.idle();
+    else finished = v.quiet > kQuietBlocksToFree;
+    if (finished || clock_ - v.started > uint64_t(kMaxRingSamples)) v.track = -1;  // free
+  }
+  if (v.instrument == InstrumentType::Sampler && v.done && grid_end) v.track = -1;
+  if (cut_done) v.track = -1;  // faded out after a cut: free
+  if (grid_end) {
+    v.last_peak = peak;
+    peak = 0;
+  }
+}
+
+void Engine::start_workers(int count, void (*set_priority)(bool), const std::atomic<bool>* follow) {
+#ifndef __EMSCRIPTEN__
+  for (int i = 0; i < count && workers_.size() < 7; ++i)
+    workers_.emplace_back([this, set_priority, follow] { worker_main(set_priority, follow); });
+#else
+  (void)count, (void)set_priority, (void)follow;
+#endif
+}
+
+namespace {
+inline void cpu_relax() {
+#if defined(__aarch64__) || defined(__arm__)
+  asm volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#endif
+}
+}  // namespace
+
+void Engine::worker_main(void (*set_priority)(bool), const std::atomic<bool>* follow) {
+  bool real_time = false;
+  while (!quit_workers_.load(std::memory_order_relaxed)) {
+    // Real-time only while the audio thread is (checked as each callback starts and as it goes).
+    const bool want = set_priority && (!follow || follow->load(std::memory_order_relaxed));
+    if (want != real_time && set_priority) {
+      set_priority(want);
+      real_time = want;
+    }
+    if (!in_callback_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(wake_mutex_);
+      wake_.wait(lock, [this] { return quit_workers_.load() || in_callback_.load(); });
+      continue;
+    }
+#if TWILL_PLUGINS
+    if (plugin_task_state_.load(std::memory_order_acquire) == 1) {
+      int posted = 1;
+      if (plugin_task_state_.compare_exchange_strong(posted, 2, std::memory_order_acq_rel)) {
+        run_plugin_task();
+        plugin_task_state_.store(3, std::memory_order_release);
+      }
+    }
+#endif
+    claim_jobs();
+    // Nothing left to take: spin a little for the next grid block's voices (they come microseconds
+    // apart while a callback renders), then sleep until there is work. A helper never holds its core
+    // while the audio thread does something else (a plugin, the effects): other threads, such as a
+    // plugin's own, need it. On a kernel without real-time throttling they would otherwise get only
+    // its small reserve for ordinary threads, waiting most of a second for it.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(kHelperSpinUs);
+    bool work = false;
+    while (in_callback_.load(std::memory_order_acquire) && !quit_workers_.load(std::memory_order_relaxed)) {
+      if ((work = work_waiting())) break;
+      if (std::chrono::steady_clock::now() >= until) break;
+      cpu_relax();
+    }
+    if (work || !in_callback_.load(std::memory_order_acquire)) continue;
+    sleepers_.fetch_add(1, std::memory_order_seq_cst);
+    {
+      std::unique_lock<std::mutex> lock(wake_mutex_);
+      wake_.wait(lock, [this] { return quit_workers_.load() || work_waiting(); });
+    }
+    sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+  }
+}
+
+// A job of the current grid block not yet taken, or the plugins' block.
+bool Engine::work_waiting() const {
+  const uint64_t s = job_state_.load(std::memory_order_seq_cst);
+  if ((uint32_t(s >> 16) & 0xffff) > (uint32_t(s) & 0xffff)) return true;
+#if TWILL_PLUGINS
+  if (plugin_task_state_.load(std::memory_order_seq_cst) == 1) return true;
+#endif
+  return false;
+}
+
+// After posting work: wakes any helper asleep waiting for it. (A helper counts itself in sleepers_
+// before it checks for work under the lock, and this reads sleepers_ after the work is posted, so
+// one of the two always sees the other.)
+void Engine::wake_sleepers() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (sleepers_.load(std::memory_order_seq_cst) == 0) return;
+  { std::lock_guard<std::mutex> lock(wake_mutex_); }
+  wake_.notify_all();
+}
+
+// Takes the current grid block's voices until none are left, rendering each.
+void Engine::claim_jobs() {
+  for (;;) {
+    uint64_t s = job_state_.load(std::memory_order_acquire);
+    const uint32_t count = uint32_t(s >> 16) & 0xffff, next = uint32_t(s) & 0xffff;
+    if (next >= count) return;
+    // The block's details, read before taking the job: valid if the take succeeds, since nothing
+    // changes them while a job of the block is still to be taken.
+    const int n = job_n_.load(std::memory_order_relaxed);
+    const bool gs = job_grid_start_.load(std::memory_order_relaxed), ge = job_grid_end_.load(std::memory_order_relaxed);
+    const float glide = job_glide_.load(std::memory_order_relaxed);
+    if (!job_state_.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
+    render_voice(*voices_[size_t(jobs_[next])], n, gs, ge, glide, job_out_[next]);
+    job_done_.fetch_add(1, std::memory_order_release);
+  }
+}
+
+// This grid block's voices (jobs_), shared out between the audio thread and the helpers.
+void Engine::render_jobs() {
+  job_done_.store(0, std::memory_order_relaxed);
+  const uint64_t block = (job_state_.load(std::memory_order_relaxed) >> 32) + 1;
+  job_state_.store(block << 32 | uint64_t(n_jobs_) << 16, std::memory_order_release);
+  wake_sleepers();
+  claim_jobs();
+  // Waiting for helpers still rendering. If one isn't done after a while it may have been taken off
+  // its core (by a thread of higher priority, or this one on the same core): sleep a little, so it
+  // can finish, rather than spin on.
+  for (int spins = 0; job_done_.load(std::memory_order_acquire) < n_jobs_; ++spins) {
+    if (spins < 4000) cpu_relax();
+    else std::this_thread::sleep_for(std::chrono::microseconds(20));
+  }
+}
+
 void Engine::render(float* out, int frames) {
   // Timed as a whole, so the load counts everything the callback does.
   const auto t0 = std::chrono::steady_clock::now();
+  if (!workers_.empty()) {
+    {
+      std::lock_guard<std::mutex> lock(wake_mutex_);
+      in_callback_.store(true, std::memory_order_release);
+    }
+    wake_.notify_all();
+  }
   render_block(out, frames);
+  if (!workers_.empty()) in_callback_.store(false, std::memory_order_release);
   if (frames <= 0) return;
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const float load = float(took * kSampleRate / frames);
@@ -1004,7 +1308,6 @@ void Engine::render_block(float* out, int frames) {
   const bool playing = playing_.load();
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
-  float main[kSubBlock], aux[kSubBlock], vl[kSubBlock], vr[kSubBlock];
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
   float peaks[kMaxTracks] = {};
   float master_peak = 0;
@@ -1086,8 +1389,11 @@ void Engine::render_block(float* out, int frames) {
     std::fill(bus_chorus, bus_chorus + 2 * n, 0.0f);
     std::fill(bus_delay, bus_delay + 2 * n, 0.0f);
     std::fill(bus_reverb, bus_reverb + 2 * n, 0.0f);
-    for (auto& vp : voices_) {
-      Voice& v = *vp;
+    // The voices that sound in this grid block, in order. Their modulators are updated here, one
+    // after another: the random LFOs share one generator.
+    n_jobs_ = 0;
+    for (size_t vi = 0; vi < voices_.size(); ++vi) {
+      Voice& v = *voices_[vi];
       if (v.track < 0) continue;
       if (v.track >= int(snap_->tracks.size())) {  // its track went away
         v.track = -1;
@@ -1103,144 +1409,33 @@ void Engine::render_block(float* out, int frames) {
       // Track settings can change while a note sounds; the note keeps its pitch and locks.
       // Modulators go on top.
       if (grid_start) update_modulators(v, t);
-      const int tl = v.track < kMaxTracks ? v.track : 0;
-      Settings set = locked(t, v.note, lane_values_[tl], v.track < kMaxTracks ? lane_counts_[tl] : 0);
-      // Mixer automation: level and pan.
-      float track_level = t.level, track_pan = t.pan;
-      float send_c = t.send_chorus, send_d = t.send_delay, send_r = t.send_reverb;
-      for (int li = 0; v.track < kMaxTracks && li < lane_counts_[tl]; ++li) {
-        const LaneValue& lv = lane_values_[tl][li];
-        if (lv.id == kParamLevel) track_level = lv.value;
-        if (lv.id == kParamPan) track_pan = lv.value;
-        if (lv.id == kParamSendChorus) send_c = lv.value;
-        if (lv.id == kParamSendDelay) send_d = lv.value;
-        if (lv.id == kParamSendReverb) send_r = lv.value;
-      }
-      // A kit drum's own sends on top (zero for every other voice).
-      send_c = std::min(1.0f, send_c + v.send_add[0]);
-      send_d = std::min(1.0f, send_d + v.send_add[1]);
-      send_r = std::min(1.0f, send_r + v.send_add[2]);
-      float pitch_offset = 0;
-      for (int m = 0; m < kModulators; ++m) {
-        const Modulator& mod = t.mods[m];
-        if (mod.type == ModType::Off || mod.dest == kParamNone) continue;
-        const float amount = mod.depth * v.mod_out[m];
-        if (mod.dest == kParamPitch) {
-          pitch_offset += amount * 24;
-        } else if (const ParamInfo* info = param_info(mod.dest)) {
-          set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
-        }
-      }
-      if (grid_start) v.tone.set(set.tone, float(kSampleRate));
-      float env_from = 1, env_to = 1;
-      const bool use_adsr = v.instrument == InstrumentType::Sampler || set.tone.amp_mode == 1;
-      if (use_adsr && grid_start) {
-        env_from = v.env.advance(set.tone, kSubBlock, float(kSampleRate));
-        env_to = v.env.level();
-      } else if (use_adsr) {
-        env_from = env_to = v.env.level();
-      }
-      if (v.fade_per_block < 1) {  // a kit slot's decay, on top of the envelope
-        env_from *= v.fade;
-        if (grid_start) v.fade *= v.fade_per_block;
-        env_to *= v.fade;
-        if (v.fade < 0.001f) v.done = true;  // faded out: free it at the end of the grid block
-      }
-
-      if (v.instrument == InstrumentType::Macro) {
-        if (grid_start) v.glide_note += (v.pitch_target - v.glide_note) * glide_step;
-        MacroParams p = macro_params_for(set.macro, set.tone, v.glide_note + pitch_offset);
-        p.fm_bank = t.fm_bank;
-        // With the ADSR in charge the low-pass gate stays open and the envelope is applied here, as
-        // a plain amplifier: the gate's own slow closing would otherwise smooth the envelope away
-        // (a retriggered note's attack, for one, would be inaudible).
-        p.level = 1;
-        p.envelope = env_to;  // what the FM, timbre and morph amounts follow
-        p.arp_step = float(60.0 * kSampleRate / (tempo() * arp_steps_per_beat(set.macro.arp_rate)));
-        v.params = p;
-        v.synth.render(p, main, aux, n);
-        for (int i = 0; i < n; ++i) {
-          const float x = set.macro.output == MacroOutput::Main ? main[i]
-                          : set.macro.output == MacroOutput::Aux ? aux[i]
-                                                                 : 0.5f * (main[i] + aux[i]);
-          const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
-          vl[i] = vr[i] = x * e;
-        }
-      } else {
-        v.inc = v.base_inc * (pitch_offset != 0 ? std::exp2(pitch_offset / 12.0) : 1.0);
-        render_sampler(v, vl, vr, n);
-        // The envelope, ramped across the block.
-        if (env_from == env_to) {
-          for (int i = 0; i < n; ++i) vl[i] *= env_to, vr[i] *= env_to;
-        } else {
-          const float step = (env_to - env_from) / float(n);
-          for (int i = 0; i < n; ++i) {
-            const float e = env_from + step * float(i + 1);
-            vl[i] *= e;
-            vr[i] *= e;
-          }
-        }
-      }
-      v.tone.process(vl, vr, n);
-      bool cut_done = false;
-      if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
-        for (int i = 0; i < n; ++i) {
-          const float g = float(std::max(0, v.cut_left - i - 1)) / float(kCutSamples);
-          vl[i] *= g;
-          vr[i] *= g;
-        }
-        v.cut_left = std::max(0, v.cut_left - n);
-        cut_done = v.cut_left == 0;
-      }
-
-      // Mix. The macro oscillator is mono: equal-power pan. Samples are stereo: balance, plus
-      // the kit slot's own pan.
-      float gl, gr;
-      if (v.instrument == InstrumentType::Macro) {
-        gl = std::cos((track_pan + 1) * 0.785398f);
-        gr = std::sin((track_pan + 1) * 0.785398f);
-      } else {
-        const float pan = std::max(-1.0f, std::min(1.0f, track_pan + v.pan));
-        gl = pan > 0 ? 1 - pan : 1;
-        gr = pan < 0 ? 1 + pan : 1;
-      }
-      gl *= track_level * v.gain;
-      gr *= track_level * v.gain;
-      float& peak = v.block_peak;
-      float& meter = peaks[tl];
-      const bool sends = send_c != 0 || send_d != 0 || send_r != 0;
+      jobs_[n_jobs_++] = int(vi);
+    }
+    // Each renders on its own (render_voice), then they're added up in voice order, so the sum is
+    // the same however the work was shared out.
+    if (!workers_.empty() && n_jobs_ > 1) {
+      job_n_.store(n, std::memory_order_relaxed);
+      job_grid_start_.store(grid_start, std::memory_order_relaxed);
+      job_grid_end_.store(grid_end, std::memory_order_relaxed);
+      job_glide_.store(glide_step, std::memory_order_relaxed);
+      render_jobs();
+    } else {
+      for (int k = 0; k < n_jobs_; ++k) render_voice(*voices_[size_t(jobs_[k])], n, grid_start, grid_end, glide_step, job_out_[k]);
+    }
+    for (int k = 0; k < n_jobs_; ++k) {
+      const VoiceOut& vo = job_out_[k];
       float* o = out + 2 * pos;
       for (int i = 0; i < n; ++i) {
-        const float l = vl[i] * gl, r = vr[i] * gr;
+        const float l = vo.l[i], r = vo.r[i];
         o[2 * i] += l;
         o[2 * i + 1] += r;
-        if (sends) {  // after the track's level and pan
-          bus_chorus[2 * i] += l * send_c, bus_chorus[2 * i + 1] += r * send_c;
-          bus_delay[2 * i] += l * send_d, bus_delay[2 * i + 1] += r * send_d;
-          bus_reverb[2 * i] += l * send_r, bus_reverb[2 * i + 1] += r * send_r;
+        if (vo.sends) {  // after the track's level and pan
+          bus_chorus[2 * i] += l * vo.send_c, bus_chorus[2 * i + 1] += r * vo.send_c;
+          bus_delay[2 * i] += l * vo.send_d, bus_delay[2 * i + 1] += r * vo.send_d;
+          bus_reverb[2 * i] += l * vo.send_r, bus_reverb[2 * i + 1] += r * vo.send_r;
         }
-        peak = std::max(peak, std::max(std::fabs(vl[i]), std::fabs(vr[i])));
-        meter = std::max(meter, std::max(std::fabs(l), std::fabs(r)));
       }
-
-      if (v.gate > 0) {
-        v.gate -= n;
-        if (v.gate <= 0) release(v);
-        else if (v.one_shot && grid_end && v.env.idle()) v.track = -1;  // choked or hit again: free
-      } else if (grid_end) {
-        v.quiet = peak < kQuietLevel ? v.quiet + 1 : 0;
-        bool finished;
-        if (v.instrument == InstrumentType::Sampler) finished = v.done || v.env.idle();
-        else if (use_adsr) finished = v.env.idle();
-        else finished = v.quiet > kQuietBlocksToFree;
-        if (finished || clock_ - v.started > uint64_t(kMaxRingSamples)) v.track = -1;  // free
-      }
-      if (v.instrument == InstrumentType::Sampler && v.done && grid_end) v.track = -1;
-      if (cut_done) v.track = -1;  // faded out after a cut: free
-      if (grid_end) {
-        v.last_peak = peak;
-        peak = 0;
-      }
+      peaks[vo.tl] = std::max(peaks[vo.tl], vo.meter);
       ++active;
     }
 
@@ -1364,6 +1559,7 @@ void Engine::plugins_all_off() {
 // its pending block and its output with it; one that went is no longer played (the app lets go of
 // its notes once nothing plays it: PluginInstance::released).
 void Engine::sync_plugins() {
+  finish_plugin_task();  // nothing plays an instance while the tracks change
   PluginTrack was[kMaxTracks];
   for (int ti = 0; ti < kMaxTracks; ++ti) was[ti] = plugin_[ti];
   for (int ti = 0; ti < kMaxTracks; ++ti) {
@@ -1389,11 +1585,60 @@ void Engine::sync_plugins() {
 }
 
 void Engine::run_plugins() {
-  for (PluginTrack& pt : plugin_) {
-    if (!pt.inst) continue;
-    pt.inst->process(pt.events, pt.count, pt.out[0], pt.out[1], kPluginBlock);
-    pt.count = 0;
+  if (workers_.empty()) {
+    for (PluginTrack& pt : plugin_) {
+      if (!pt.inst) continue;
+      pt.inst->process(pt.events, pt.count, pt.out[0], pt.out[1], kPluginBlock);
+      pt.count = 0;
+    }
+    return;
   }
+  // With helpers: what a helper played of the block before last sounds over the next one, and the
+  // block just gathered goes to a helper now, to play alongside the voices. Plugins can take long
+  // (and may wait on their own threads); the audio thread renders voices meanwhile instead of
+  // waiting. If no helper takes it by the next plugin block, the audio thread plays it then.
+  finish_plugin_task();
+  bool any = false;
+  for (int ti = 0; ti < kMaxTracks; ++ti) {
+    PluginTrack& pt = plugin_[ti];
+    PluginTask& tk = plugin_task_[ti];
+    if (pt.inst && tk.inst == pt.inst) {
+      std::copy(tk.out[0], tk.out[0] + kPluginBlock, pt.out[0]);
+      std::copy(tk.out[1], tk.out[1] + kPluginBlock, pt.out[1]);
+    } else {
+      std::fill(pt.out[0], pt.out[0] + kPluginBlock, 0.0f);
+      std::fill(pt.out[1], pt.out[1] + kPluginBlock, 0.0f);
+    }
+    tk.inst = pt.inst;
+    tk.count = pt.count;
+    std::copy(pt.events, pt.events + pt.count, tk.events);
+    pt.count = 0;
+    any = any || pt.inst;
+  }
+  if (!any) return;
+  plugin_task_state_.store(1, std::memory_order_seq_cst);
+  wake_sleepers();
+}
+
+void Engine::run_plugin_task() {
+  for (PluginTask& tk : plugin_task_)
+    if (tk.inst) tk.inst->process(tk.events, tk.count, tk.out[0], tk.out[1], kPluginBlock);
+}
+
+void Engine::finish_plugin_task() {
+  const int state = plugin_task_state_.load(std::memory_order_acquire);
+  if (state == 0) return;
+  int posted = 1;
+  if (state == 1 && plugin_task_state_.compare_exchange_strong(posted, 2, std::memory_order_acq_rel)) {
+    run_plugin_task();
+  } else {
+    // A helper is playing it: as render_jobs waits for a voice.
+    for (int spins = 0; plugin_task_state_.load(std::memory_order_acquire) != 3; ++spins) {
+      if (spins < 4000) cpu_relax();
+      else std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  }
+  plugin_task_state_.store(0, std::memory_order_release);
 }
 #endif
 
