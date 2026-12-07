@@ -26,6 +26,7 @@ struct Gesture {
   PointerEvent::Source source = PointerEvent::Mouse;
   int button = 1;  // 2: the mouse's right button
   bool shift = false;
+  bool ctrl = false, alt = false;  // Wheel: Ctrl or Alt held (zoom)
   int x = 0, y = 0;              // where it is now
   int start_x = 0, start_y = 0;  // where it went down
   int dx = 0, dy = 0;            // Drag and Pan: moved since the last

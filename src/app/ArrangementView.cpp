@@ -39,9 +39,45 @@ ArrangementView::Layout ArrangementView::layout() const {
   l.ruler = Rect{c.x + header_w, c.y, c.w - header_w, ruler_h};
   l.headers = Rect{c.x, c.y + ruler_h, header_w, c.h - ruler_h};
   l.grid = Rect{c.x + header_w, c.y + ruler_h, c.w - header_w, c.h - ruler_h};
-  l.row_h = int(app_.u(kRowH));
-  l.bar_w = std::max(4, int(app_.u(kBarW)) / bars_per_cell_);
+  l.row_h = zoomed(app_.u(kRowH), app_.zoom(Zoom::ArrangeTall), 8);
+  l.bar_w = std::max(4, zoomed(app_.u(kBarW), app_.zoom(Zoom::ArrangeWide)) / bars_per_cell_);
   return l;
+}
+
+void ArrangementView::zoom_by(bool tall, int steps, int at) {
+  const Zoom z = tall ? Zoom::ArrangeTall : Zoom::ArrangeWide;
+  const Layout before = layout();
+  if (!steps || !app_.set_zoom(z, app_.zoom(z) + steps)) return;
+  const Layout after = layout();
+  if (tall) {
+    const int y = at >= 0 ? at : before.grid.y + (app_.track() - top_track_) * before.row_h + before.row_h / 2;
+    const int off = std::max(0, std::min(before.grid.h, y - before.grid.y));
+    const int ntracks = int(app_.project().tracks.size());
+    const int visible = std::max(1, after.grid.h / after.row_h);
+    top_track_ = std::min(std::max(0, ntracks - visible), zoom_anchor(top_track_, off, before.row_h, after.row_h));
+  } else {
+    const int x = at >= 0 ? at : bar_x(before, std::max(0, cursor_bar_) + 0.5);
+    const int off = std::max(0, std::min(before.grid.w, x - before.grid.x));
+    scroll_bar_ = std::min(9999, zoom_anchor(scroll_bar_, off, before.bar_w, after.bar_w));
+  }
+  if (at < 0) clamp_scroll(after);  // from the keys: the cursor stays in sight
+  app_.invalidate(app_.content_rect());
+}
+
+void ArrangementView::go_home() {
+  if (cursor_bar_ > 0) cursor_bar_ = 0;  // on the header column, it stays there
+  scroll_bar_ = 0;
+  app_.invalidate(app_.content_rect());
+}
+
+void ArrangementView::duplicate_at_cursor() {
+  const int track = app_.track();
+  const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
+  if (pi < 0) {
+    app_.message("Nothing to duplicate: put the cursor on a clip");
+    return;
+  }
+  if (duplicate(track, pi)) clamp_scroll(layout());
 }
 
 int ArrangementView::bar_x(const Layout& l, double bar) const {
@@ -281,12 +317,22 @@ void ArrangementView::open_main_menu() {
                     [&app](int, bool) { app.set_auto_names(!app.auto_names()); }});
   app.add_output_boost_field(fields);
   app.add_battery_field(fields);
+  if (app.platform().computer())  // everything bigger or smaller, on top of the screen's own scaling
+    fields.push_back({"UI size", [&app] { return std::to_string(app.ui_size()) + "%"; },
+                      [&app](int step, bool) {
+                        const int n = int(sizeof App::kUiSizes / sizeof App::kUiSizes[0]);
+                        int i = 0;
+                        while (i < n && App::kUiSizes[i] != app.ui_size()) ++i;
+                        app.set_ui_size(App::kUiSizes[std::max(0, std::min(n - 1, (i == n ? 2 : i) + step))]);
+                      }});
   if (!app.platform().system_sets_audio_buffer())
     fields.push_back({"Audio buffer", [&app] { return app.audio_buffer_text(); },
                       [&app](int, bool) { app.set_safe_audio(!app.safe_audio()); }});
   heading("Help");
   fields.push_back({"Quick start", [] { return std::string("press A"); }, nullptr, [&app] { app.open_quick_start(); }});
   fields.push_back({"Controls", [] { return std::string("press A"); }, nullptr, [&app] { app.open_controls(); }});
+  if (app.platform().computer())
+    fields.push_back({"Mouse and keys", [] { return std::string("press A"); }, nullptr, [&app] { app.open_pc_help(); }});
   fields.push_back({"About", [] { return std::string("press A"); }, nullptr, [&app] { app.open_about(); }});
   if (app.platform().can_quit())
     fields.push_back({"Quit Twill", [] { return std::string("press A"); }, nullptr, [&app] { app.ask_quit(); }});
@@ -1007,6 +1053,15 @@ void ArrangementView::pointer(const Gesture& g) {
       return;
     case Gesture::Wheel:
       if (!content.contains(g.x, g.y)) return;
+      // Ctrl: wider or narrower bars, about the pointer; Alt: taller or shorter tracks.
+      if (g.ctrl || g.alt) {
+        const bool tall = g.alt && !g.ctrl;
+        zoom_wheel_ += g.wheel_y;  // a trackpad's fractions add up to whole steps
+        const int steps = int(zoom_wheel_);
+        zoom_wheel_ -= float(steps);
+        if (steps) zoom_by(tall, steps, tall ? g.y : g.x);
+        return;
+      }
       // Away from the user: up the tracks (Shift, or a sideways wheel: back along the bars).
       if (g.shift) scroll_by(l, 0, -g.wheel_y * 2);
       else scroll_by(l, -g.wheel_y, g.wheel_x * 2);

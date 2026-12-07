@@ -20,6 +20,8 @@
 //   right-click, or a finger's long press: the clip's menu (open, duplicate, copy, length,
 //                      delete); the track's settings; on an empty bar, a menu (new, paste, main menu)
 //   wheel, two fingers scroll (Shift + wheel: along the bars); a pinch zooms
+//   Ctrl + wheel       bars wider or narrower (about the pointer); Alt + wheel: tracks taller or
+//                      shorter (a computer's zoom: App::zoom, kept in settings.txt)
 #pragma once
 #include <vector>
 
@@ -44,6 +46,12 @@ class ArrangementView {
   // A global chord used L or R (L/R + Start): releasing it then does nothing here.
 
   void pointer(const Gesture& g);
+  // A computer's zoom: `steps` wider (or, `tall`, taller tracks), about the pixel `at` across (or
+  // down) the view; -1: about the cursor. And Home: the cursor back to bar 1. Ctrl + D: Y's linked
+  // copy of the clip under the cursor.
+  void zoom_by(bool tall, int steps, int at = -1);
+  void go_home();
+  void duplicate_at_cursor();
   // Where things are on screen, for the pointer's tests (empty when not shown).
   Rect bar_rect(int track, int bar) const;
   Rect header_rect(int track) const;
@@ -99,7 +107,7 @@ class ArrangementView {
   // scrolled itself because it was held at an edge.
   int drag_x0_ = 0, drag_scroll0_ = 0, drag_x_ = 0;
   uint64_t edge_scroll_us_ = 0;
-  float scroll_tracks_ = 0, scroll_bars_ = 0, pinch_ = 0;
+  float scroll_tracks_ = 0, scroll_bars_ = 0, pinch_ = 0, zoom_wheel_ = 0;
 };
 
 }  // namespace twill

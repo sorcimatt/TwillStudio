@@ -78,9 +78,65 @@ PianoRollView::Layout PianoRollView::layout() const {
     l.lane = Rect{l.grid.x, l.grid.bottom(), l.grid.w, lane_h};
     l.lane_label = Rect{c.x, l.grid.bottom(), keys_w, lane_h};
   }
-  l.row_h = int(app_.u(kit ? 16 : 13));  // a kit's rows are taller, for its names
-  l.cell_w = int(app_.u(22));
+  l.row_h = zoomed(app_.u(kit ? 16 : 13), app_.zoom(Zoom::RollTall), 6);  // a kit's rows are taller, for its names
+  l.cell_w = zoomed(app_.u(22), app_.zoom(Zoom::RollWide), 6);
   return l;
+}
+
+void PianoRollView::zoom_by(bool tall, int steps, int at) {
+  const Zoom z = tall ? Zoom::RollTall : Zoom::RollWide;
+  const Layout before = layout();
+  if (!steps || !app_.set_zoom(z, app_.zoom(z) + steps)) return;
+  const Layout after = layout();
+  if (tall) {
+    const int r = std::max(0, row_of(cursor_pitch_));
+    const int y = at >= 0 ? at : before.grid.y + (r - top_row_) * before.row_h + before.row_h / 2;
+    const int off = std::max(0, std::min(before.grid.h, y - before.grid.y));
+    const int visible = std::max(1, after.grid.h / after.row_h);
+    top_row_ = std::min(std::max(0, int(rows_.size()) - visible), zoom_anchor(top_row_, off, before.row_h, after.row_h));
+  } else {
+    const Tick s = snap();
+    const int x = at >= 0 ? at : tick_x(before, cursor_) + before.cell_w / 2;
+    const int off = std::max(0, std::min(before.grid.w, x - before.grid.x));
+    const Clip* clip = app_.open_clip();
+    const Tick last = clip ? std::max<Tick>(0, (clip->length - 1) / s * s) : 0;
+    scroll_ = std::min(last, Tick(zoom_anchor(int(scroll_ / s), off, before.cell_w, after.cell_w)) * s);
+  }
+  if (at < 0) keep_cursor_visible(after);  // from the keys: the cursor stays in sight
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::go_home() {
+  cursor_ = 0;
+  scroll_ = 0;
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::duplicate() {
+  const Clip* clip = app_.open_clip();
+  const std::vector<uint32_t> ids = targets();
+  if (!clip || ids.empty()) {
+    app_.message("Nothing to duplicate: select notes, or put the cursor on one");
+    return;
+  }
+  // Right after the last of them ends, on the grid; the clipboard is left as it was.
+  Tick first = clip->length, end = 0;
+  for (uint32_t id : ids)
+    if (const Note* n = clip->find(id)) first = std::min(first, n->start), end = std::max(end, n->start + n->length);
+  const Tick s = snap();
+  const Tick at = (end + s - 1) / s * s;
+  if (at >= clip->length) {
+    app_.message("No room after these notes in the clip");
+    return;
+  }
+  const std::vector<Note> board = app_.note_clipboard();
+  copy();
+  cursor_ = at;  // the copies start there, and a second Ctrl + D goes on after them
+  paste();
+  if (app_.note_clipboard().size() == 1) app_.message("Duplicated 1 note");
+  else app_.message("Duplicated " + std::to_string(app_.note_clipboard().size()) + " notes");
+  app_.note_clipboard() = board;
+  keep_cursor_visible(layout());
 }
 
 int PianoRollView::tick_x(const Layout& l, Tick t) const {
@@ -1494,6 +1550,15 @@ void PianoRollView::pointer(const Gesture& g) {
     }
     case Gesture::Wheel:
       if (!content.contains(g.x, g.y)) return;
+      // Ctrl: wider or narrower cells, about the pointer; Alt: taller or shorter rows.
+      if (g.ctrl || g.alt) {
+        const bool tall = g.alt && !g.ctrl;
+        zoom_wheel_ += g.wheel_y;  // a trackpad's fractions add up to whole steps
+        const int steps = int(zoom_wheel_);
+        zoom_wheel_ -= float(steps);
+        if (steps) zoom_by(tall, steps, tall ? g.y : g.x);
+        return;
+      }
       // Away from the user: up the rows (Shift, or a sideways wheel: back in time).
       if (g.shift) scroll_by(l, 0, -g.wheel_y * 2);
       else scroll_by(l, -g.wheel_y * 3, g.wheel_x * 2);

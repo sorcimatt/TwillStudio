@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 #include "app/ArrangementView.h"
@@ -45,8 +46,15 @@ App::App(Platform& platform) : p_(platform), loader_(std::make_unique<PresetLoad
 App::~App() = default;
 
 bool App::start() {
-  scale_ = p_.ui_scale();
+  platform_scale_ = scale_ = p_.ui_scale();
   load_settings();
+  // A computer's own zoom and UI size (never set on a handheld: its layout stays as it is).
+  static const char* const kZoomKeys[] = {"view.arrange_wide", "view.arrange_tall", "view.roll_wide", "view.roll_tall"};
+  for (int z = 0; z < int(Zoom::kCount); ++z)
+    zoom_[z] = zoom_clamp(Zoom(z), std::atoi(setting(kZoomKeys[z]).c_str()));
+  for (int s : kUiSizes)
+    if (std::atoi(setting("ui.size").c_str()) == s) ui_size_ = s;
+  scale_ = platform_scale_ * float(ui_size_) / 100;
   if (int n = make_factory_sounds(p_)) p_.log("made %d factory sounds", n);
   std::vector<uint8_t> bytes;
   std::string error;
@@ -748,7 +756,156 @@ void App::open_quick_start() {
     field.buttons = true;
     fields.push_back(std::move(field));
   }
+  if (p_.computer()) {  // the mouse, zoom and Ctrl shortcuts: a page of their own
+    InspectorField field{"F1", [] { return std::string("mouse and keys"); }, nullptr, [this] { open_pc_help(); }};
+    field.buttons = true;
+    fields.push_back(std::move(field));
+  }
   open_inspector("Quick start", std::move(fields), "again: Menu > Help");
+}
+
+// --- On a computer: the mouse and keys, zoom, UI size ------------------------------------------
+
+void App::open_pc_help() {
+  // Labels are keys, drawn as keycaps ("Ctrl + S"); a heading has no value.
+  static const char* const kRows[][2] = {
+      {"MOUSE", ""},
+      {"Click", "add a note; pick a clip"},
+      {"Drag", "move it; its end: length"},
+      {"Shift + drag", "select an area"},
+      {"Double-click", "delete a note; open a clip"},
+      {"Right-click", "delete a note; clip menu"},
+      {"Wheel", "scroll up and down"},
+      {"Shift + wheel", "scroll sideways"},
+      {"Ctrl + wheel", "zoom: wider, narrower"},
+      {"Alt + wheel", "rows taller, shorter"},
+      {"KEYS", ""},
+      {"Space", "play / stop"},
+      {"Home", "back to the start"},
+      {"Ctrl + S", "save"},
+      {"Ctrl + Z", "undo"},
+      {"Ctrl + Y", "redo"},
+      {"Ctrl + C", "copy"},
+      {"Ctrl + V", "paste at the cursor"},
+      {"Ctrl + D", "duplicate"},
+      {"Ctrl + A", "select all notes"},
+      {"Delete", "delete"},
+      {"Ctrl + plus or minus", "zoom: wider, narrower"},
+      {"Ctrl + Up or Down", "rows taller, shorter"},
+      {"Ctrl + 0", "zoom back to normal"},
+      {"Ctrl + Shift + plus or minus", "everything bigger, smaller"},
+      {"F11", "full screen"},
+      {"1 or 2", "other screens"},
+      {"Esc", "menu"},
+      {"Arrows", "move the cursor"},
+      {"X or Z or S or A", "the handheld's A B X Y"},
+  };
+  std::vector<InspectorField> fields;
+  for (const auto& r : kRows) {
+    const std::string value = r[1];
+    InspectorField field{r[0], [value] { return value; }, nullptr};
+    field.heading = value.empty();
+    field.buttons = !field.heading;
+    fields.push_back(std::move(field));
+  }
+  open_inspector("Mouse and keys", std::move(fields), "F1: this page");
+}
+
+bool App::set_zoom(Zoom z, int step) {
+  step = zoom_clamp(z, step);
+  if (step == zoom_[int(z)]) return false;
+  zoom_[int(z)] = step;
+  static const char* const kZoomKeys[] = {"view.arrange_wide", "view.arrange_tall", "view.roll_wide", "view.roll_tall"};
+  set_setting(kZoomKeys[int(z)], std::to_string(step));
+  invalidate(content_);
+  return true;
+}
+
+void App::set_ui_size(int percent) {
+  bool known = false;
+  for (int s : kUiSizes) known |= s == percent;
+  if (!known || percent == ui_size_) return;
+  ui_size_ = percent;
+  scale_ = platform_scale_ * float(ui_size_) / 100;
+  set_setting("ui.size", std::to_string(percent));
+  size_ = Size{};  // laid out again at the next frame
+  invalidate_all();
+}
+
+void App::command(Command c) {
+  if (name_edit_) return;
+  const bool roll = view_ == View::PianoRoll, arrange = view_ == View::Arrangement;
+  // Shortcuts for the view's contents wait while a panel is open; the rest work anywhere.
+  const bool view_free = !inspector_open() && !notice_open();
+  auto step_ui = [this](int by) {
+    const int n = int(sizeof kUiSizes / sizeof kUiSizes[0]);
+    int i = 0;
+    while (i < n && kUiSizes[i] != ui_size_) ++i;
+    i = std::max(0, std::min(n - 1, (i == n ? 2 : i) + by));
+    set_ui_size(kUiSizes[i]);
+    message("UI size " + std::to_string(ui_size_) + "%");
+  };
+  switch (c) {
+    case Command::Save:
+      if (save_project_file()) message("Saved \"" + project_.name + "\"");
+      break;
+    case Command::Undo:
+      history_.end_gesture();
+      message(history_.undo() ? "Undone" : "Nothing to undo");
+      break;
+    case Command::Redo:
+      history_.end_gesture();
+      message(history_.redo() ? "Redone" : "Nothing to redo");
+      break;
+    case Command::Copy:
+    case Command::Paste:
+      if (!view_free) break;
+      history_.end_gesture();
+      if (roll) c == Command::Copy ? roll_->copy() : roll_->paste();
+      else if (arrange) c == Command::Copy ? arrangement_->copy() : arrangement_->paste();
+      break;
+    case Command::Duplicate:
+      if (!view_free) break;
+      history_.end_gesture();
+      if (roll) roll_->duplicate();
+      else if (arrange) arrangement_->duplicate_at_cursor();
+      break;
+    case Command::SelectAll:
+      if (view_free && roll) roll_->select_all();
+      break;
+    case Command::Wider:
+    case Command::Narrower:
+    case Command::Taller:
+    case Command::Shorter: {
+      if (!view_free) break;
+      const bool tall = c == Command::Taller || c == Command::Shorter;
+      const int by = c == Command::Wider || c == Command::Taller ? 1 : -1;
+      if (roll) roll_->zoom_by(tall, by);
+      else if (arrange) arrangement_->zoom_by(tall, by);
+      break;
+    }
+    case Command::ZoomReset:
+      if (!view_free) break;
+      if (roll) roll_->zoom_by(false, -zoom(Zoom::RollWide)), roll_->zoom_by(true, -zoom(Zoom::RollTall));
+      else if (arrange) arrangement_->zoom_by(false, -zoom(Zoom::ArrangeWide)), arrangement_->zoom_by(true, -zoom(Zoom::ArrangeTall));
+      break;
+    case Command::Home:
+      if (!view_free) break;
+      if (roll) roll_->go_home();
+      else if (arrange) arrangement_->go_home();
+      // Playing: on from the start too (the clip's in the roll, the song's elsewhere).
+      if (engine_->playing() && (roll || arrange)) {
+        play_from(roll ? roll_->cursor_song_position() : arrangement_->cursor_song_position());
+        invalidate(top_bar_);
+      }
+      break;
+    case Command::Help:
+      open_pc_help();
+      break;
+    case Command::UiBigger: step_ui(1); break;
+    case Command::UiSmaller: step_ui(-1); break;
+    case Command::EraseBack: break;  // the name editor's (see handle_name_edit)
+  }
 }
 
 // The song: its name, and saving, loading and starting one.
@@ -1298,6 +1455,16 @@ void App::follow_clock() {
 void App::handle_name_edit() {
   const InputTracker& in = input_;
   const int n = int(sizeof kNameChars) - 1;
+  // A computer keyboard types the name: letters go in at the cursor, Backspace takes the one before.
+  for (; erase_back_ > 0; --erase_back_)
+    if (name_cursor_ > 0) name_draft_.erase(size_t(--name_cursor_), 1);
+  for (char t : typed_)
+    if (t != 0 && std::strchr(kNameChars, t) && name_cursor_ < 31) {
+      if (name_cursor_ > int(name_draft_.size())) name_draft_.resize(size_t(name_cursor_), ' ');
+      name_draft_.insert(size_t(name_cursor_++), 1, t);
+      if (name_draft_.size() > 32) name_draft_.resize(32);
+    }
+  typed_.clear();
   if (name_cursor_ >= int(name_draft_.size())) name_draft_.resize(size_t(name_cursor_) + 1, ' ');
   char& ch = name_draft_[size_t(name_cursor_)];
   int idx = 0;
@@ -1436,8 +1603,13 @@ void App::draw_name_edit(Canvas& c) {
   }
   c.set_clip(saved);
   int ty = y + int(u(56));
-  for (const char* line : {"Up/Down: change letter", "Left/Right: move", "Y: delete letter",
-                           track ? "X: next part name" : "X: make up a name", "A: done   B: cancel"}) {
+  // On a computer the name is typed (see Platform::set_typing), so the lines name the keys.
+  const bool pc = p_.computer();
+  for (const char* line :
+       {pc ? "Type the name, or Up/Down: change letter" : "Up/Down: change letter", "Left/Right: move",
+        pc ? "Backspace, Delete: erase" : "Y: delete letter",
+        track ? (pc ? "Tab: next part name" : "X: next part name") : (pc ? "Tab: make up a name" : "X: make up a name"),
+        pc ? "Enter: done   Esc: cancel" : "A: done   B: cancel"}) {
     c.text(f, r.x + u(12), ty, line, theme_.text_secondary);
     ty += int(u(20));
   }
@@ -1468,7 +1640,8 @@ void App::load_settings() {
     if (line == "quickstart=seen") quick_start_seen_ = true;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if (line.rfind("rec.", 0) == 0 && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
+    if ((line.rfind("rec.", 0) == 0 || line.rfind("view.", 0) == 0 || line.rfind("ui.", 0) == 0) && eq != std::string::npos)
+      settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
 }
@@ -1872,6 +2045,12 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
   input_.update(state.held, now);
   if (state.quit_requested) quit_ = true;
+  // The window moved to a screen with another scaling: everything follows (times the UI size).
+  if (p_.ui_scale() != platform_scale_) {
+    platform_scale_ = p_.ui_scale();
+    scale_ = platform_scale_ * float(ui_size_) / 100;
+    size_ = Size{};
+  }
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
   // Keyboard or game controller: everything that names a button is drawn again in the other's terms.
   if (p_.keyboard_labels() != keyboard_labels_) {
@@ -1915,6 +2094,8 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   else {
     app_has_buttons = true;
   }
+  typed_ = state.text;
+  erase_back_ = int(std::count(state.commands.begin(), state.commands.end(), Command::EraseBack));
   if (app_has_buttons) {
     handle_global();
     // While Select or Menu is held, buttons belong to the global chords above, not the view.
@@ -1934,6 +2115,14 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       else mixer_->handle_input();
     }
   }
+
+  // A computer keyboard's shortcuts, after the buttons (Ctrl held: the keys pressed no buttons).
+  if (app_has_buttons)
+    for (Command c : state.commands) command(c);
+  typed_.clear();
+  erase_back_ = 0;
+  // Typing a name on a computer: its letters are text, not buttons, while the editor is open.
+  p_.set_typing(name_edit_ && app_has_buttons);
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
   pointer_.update(state.pointer, now, u(4));

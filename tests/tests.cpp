@@ -5418,6 +5418,201 @@ void test_ui_pointer_double_click_opens_once() {
   CHECK(ui.app.inspector_open() && ui.app.inspector_title() == title && ui.app.inspector_selection() == sel);
 }
 
+// A computer's zoom (ViewZoom.h): step 0 is the handheld's size, four steps double it; zooming about
+// a point keeps what was under it there, to the nearest whole unit.
+void test_view_zoom_maths() {
+  using twill::Zoom;
+  CHECK(twill::zoom_factor(0) == 1.0f);
+  CHECK(std::fabs(twill::zoom_factor(4) - 2.0f) < 1e-6f && std::fabs(twill::zoom_factor(-4) - 0.5f) < 1e-6f);
+  for (int s = twill::kZoomWideMin; s < twill::kZoomWideMax; ++s) CHECK(twill::zoom_factor(s + 1) > twill::zoom_factor(s));
+  CHECK(twill::zoom_clamp(Zoom::RollWide, 99) == twill::kZoomWideMax && twill::zoom_clamp(Zoom::RollWide, -99) == twill::kZoomWideMin);
+  CHECK(twill::zoom_clamp(Zoom::ArrangeTall, 99) == twill::kZoomTallMax && twill::zoom_clamp(Zoom::RollTall, -99) == twill::kZoomTallMin);
+  CHECK(twill::zoomed(22, 0) == 22 && twill::zoomed(22, 4) == 44 && twill::zoomed(10, -40, 6) == 6);
+  // 100 pixels in, 20-pixel cells from cell 10: cell 15 under the point; at 40 pixels a cell, the
+  // view then starts 2.5 cells before it (rounded: 13). Never before the start.
+  CHECK(twill::zoom_anchor(10, 100, 20, 40) == 13);
+  CHECK(twill::zoom_anchor(10, 0, 20, 40) == 10);  // about the left edge: it stays put
+  CHECK(twill::zoom_anchor(0, 300, 40, 20) == 0);
+  CHECK(twill::zoom_anchor(10, 100, 40, 20) == 8);  // narrower: 12.5 - 5
+  for (int start : {0, 3, 17})
+    for (int off : {0, 37, 250})
+      for (int w0 : {11, 22, 31})
+        for (int w1 : {9, 26, 44}) {
+          const int s1 = twill::zoom_anchor(start, off, w0, w1);
+          const double before = start + double(off) / w0, after = s1 + double(off) / w1;
+          if (start + double(off) / w0 - double(off) / w1 >= 0)
+            CHECK_MSG(std::fabs(after - before) <= 0.5 + 1e-9, "%d %d %d %d: %f vs %f", start, off, w0, w1, after, before);
+        }
+}
+
+// On a computer: Ctrl + wheel makes the roll's cells and the arrangement's bars wider about the
+// pointer, Alt + wheel the rows taller; the keys do it about the cursor; a click still lands on the
+// cell or bar drawn under it; the zoom is kept in settings.txt. The shortcuts: undo, redo, copy,
+// paste, duplicate, select all, Home, save, the help page and the UI size.
+void test_ui_pc_zoom_and_keys() {
+  using twill::Command;
+  using twill::Tick;
+  using twill::Zoom;
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  auto wheel = [&](int x, int y, float notches, bool ctrl, bool alt) {
+    twill::PointerEvent e;
+    e.type = twill::PointerEvent::Wheel;
+    e.x = x;
+    e.y = y;
+    e.wheel_y = notches;
+    e.ctrl = ctrl;
+    e.alt = alt;
+    ui.platform.pointer.push_back(e);
+    ui.step(0);
+  };
+  auto cmd = [&](Command c) {
+    ui.platform.commands.push_back(c);
+    ui.step(0);
+  };
+
+  // The roll: wider cells about the pointer, the cell under the pointer still under it; a click on
+  // a zoomed cell adds the note there.
+  ui.tap(twill::kRight, twill::kSelect);
+  ui.step(0);
+  CHECK(ui.app.view() == twill::App::View::PianoRoll);
+  twill::PianoRollView& roll = ui.app.roll();
+  const Tick s = roll.grid_ticks();
+  const int pitch = ui.clip().notes.front().pitch + 1;
+  const twill::Rect c2 = roll.cell_rect(2 * s, pitch);
+  // About a cell well into the view (by the start the view can't scroll back to keep it put).
+  const twill::Rect c12 = roll.cell_rect(12 * s, pitch);
+  const int px = c12.x + c12.w / 2;
+  for (int i = 0; i < 4; ++i) wheel(px, c12.y + c12.h / 2, 1, true, false);
+  const twill::Rect c12w = roll.cell_rect(12 * s, pitch);
+  CHECK_MSG(std::abs(c12w.w - 2 * c2.w) <= 1, "cell %d wide, was %d", c12w.w, c2.w);
+  CHECK_MSG(c12w.x - c12w.w / 2 <= px && px < c12w.right() + c12w.w / 2, "cell at %d..%d, the pointer at %d", c12w.x,
+            c12w.right(), px);
+  CHECK(roll.scroll() > 0);
+  wheel(px, c12w.y + c12w.h / 2, 2, false, true);  // Alt: taller rows, about that row
+  CHECK(ui.app.zoom(Zoom::RollTall) == 2 && roll.cell_rect(12 * s, pitch).h > c2.h);
+  const size_t notes = ui.clip().notes.size();
+  const twill::Rect target = roll.cell_rect(12 * s, pitch);
+  CHECK_MSG(!target.empty(), "cell at %d,%d %dx%d; top row %d", target.x, target.y, target.w, target.h, roll.top_row());
+  ui.click(target);
+  CHECK(ui.clip().notes.size() == notes + 1);
+  bool there = false;
+  for (const twill::Note& n : ui.clip().notes) there |= n.start == 12 * s && n.pitch == pitch;
+  CHECK(there);
+  // Ctrl + D: the new note again right after itself; Ctrl + A: every note.
+  cmd(Command::Duplicate);
+  CHECK(ui.clip().notes.size() == notes + 2);
+  cmd(Command::SelectAll);
+  CHECK(roll.selection().size() == ui.clip().notes.size());
+  // Ctrl + C, then Home and Ctrl + V: a copy of all of them at the clip's start, over the old.
+  cmd(Command::Copy);
+  cmd(Command::Home);
+  CHECK(roll.cursor() == 0 && roll.scroll() == 0);
+  cmd(Command::Paste);
+  CHECK(ui.clip().notes.size() >= notes + 2);
+  // The arrangement: bars twice as wide after four steps; a click on a bar still makes its clip.
+  ui.tap(twill::kLeft, twill::kSelect);  // back to the arrangement
+  ui.step(0);
+  CHECK(ui.app.view() == twill::App::View::Arrangement);
+  twill::ArrangementView& arr = ui.app.arrangement();
+  const twill::Rect b0 = arr.bar_rect(1, 0);
+  for (int i = 0; i < 4; ++i) wheel(b0.x + 2, b0.y + 2, 1, true, false);
+  CHECK(ui.app.zoom(Zoom::ArrangeWide) == 4 && ui.app.setting("view.arrange_wide") == "4");
+  const twill::Rect b0w = arr.bar_rect(1, 0);
+  CHECK_MSG(std::abs(b0w.w - 2 * b0.w) <= 1, "bar %d wide, was %d", b0w.w, b0.w);
+  wheel(b0.x + 2, b0.y + 2, 2, false, true);  // Alt: taller tracks
+  CHECK(ui.app.zoom(Zoom::ArrangeTall) == 2 && arr.bar_rect(1, 0).h > b0.h);
+  const size_t clips = ui.app.project().tracks[1].arrangement.size();
+  ui.click(arr.bar_rect(1, 0));  // (Snare's own clip is at bar 3: room for a copy after this one)
+  CHECK(ui.app.project().tracks[1].arrangement.size() == clips + 1);
+  bool at0 = false;
+  for (const twill::Placement& pl : ui.app.project().tracks[1].arrangement) at0 |= pl.start == 0;
+  CHECK(at0);
+  // Ctrl + D: a linked copy after it; Ctrl + Z, Ctrl + Y.
+  cmd(Command::Duplicate);
+  CHECK(ui.app.project().tracks[1].arrangement.size() == clips + 2);
+  cmd(Command::Undo);
+  CHECK(ui.app.project().tracks[1].arrangement.size() == clips + 1);
+  cmd(Command::Redo);
+  CHECK(ui.app.project().tracks[1].arrangement.size() == clips + 2);
+  cmd(Command::ZoomReset);
+  CHECK(ui.app.zoom(Zoom::ArrangeWide) == 0 && ui.app.zoom(Zoom::ArrangeTall) == 0 && arr.bar_rect(1, 0).w == b0.w);
+  // Plain wheel: it scrolls, as ever (no zoom).
+  wheel(b0.x + 2, b0.y + 2, -1, false, false);
+  CHECK(ui.app.zoom(Zoom::ArrangeWide) == 0 && ui.app.zoom(Zoom::ArrangeTall) == 0);
+
+  // A panel open: the view's shortcuts wait (no zoom); Help opens the mouse and keys page.
+  cmd(Command::Help);
+  CHECK(ui.app.inspector_open() && ui.app.inspector_title() == "Mouse and keys");
+  const int tall = ui.app.zoom(Zoom::ArrangeTall);
+  cmd(Command::Taller);
+  CHECK(ui.app.zoom(Zoom::ArrangeTall) == tall);
+  ui.tap(twill::kB);
+  CHECK(!ui.app.inspector_open());
+  // Ctrl + S: the song saved.
+  cmd(Command::Save);
+  CHECK(ui.app.message_text().rfind("Saved", 0) == 0);
+  // The UI size: bigger by a step (100 to 110%), everything scaled; kept.
+  const float scale = ui.app.scale_value();
+  cmd(Command::UiBigger);
+  CHECK(ui.app.ui_size() == 110 && std::fabs(ui.app.scale_value() - scale * 1.1f) < 1e-4f && ui.app.setting("ui.size") == "110");
+  cmd(Command::UiSmaller);
+  CHECK(ui.app.ui_size() == 100 && ui.app.scale_value() == scale);
+  cmd(Command::UiBigger);
+
+  // Started again: the zoom and the UI size as they were left.
+  twill::App again{ui.platform};
+  again.start();
+  CHECK(again.zoom(Zoom::RollWide) == 4 && again.zoom(Zoom::RollTall) == 2 && again.ui_size() == 110);
+  CHECK(std::fabs(again.scale_value() - scale * 1.1f) < 1e-4f);
+  again.stop();
+}
+
+// The handheld: no "UI size" or "Mouse and keys" rows, and its layout at zoom 0 whatever happens
+// (it has no Ctrl key, so no zoom ever comes).
+// A name on a computer is typed: the editor asks for typing, letters go in at the cursor, Backspace
+// takes the one before, other characters are left out, Enter (A) keeps the name; closing the
+// editor stops the typing.
+void test_ui_pc_typing_names() {
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  CHECK(!ui.platform.typing);
+  ui.app.edit_track_name(0);
+  ui.step(0);
+  CHECK(ui.platform.typing);
+  const std::string before = ui.app.project().tracks[0].name;
+  ui.platform.text = "s 2Ã©!";  // an accented letter and "!" aren't name letters
+  ui.step(0);
+  ui.platform.commands = {twill::Command::EraseBack, twill::Command::EraseBack, twill::Command::Save};
+  ui.step(0);  // Save waits: the name is being typed
+  ui.platform.text = "x";
+  ui.step(0);
+  ui.tap(twill::kA);
+  CHECK(ui.app.project().tracks[0].name == before + "sx");
+  CHECK(!ui.platform.typing);
+}
+
+void test_ui_handheld_no_pc_rows() {
+  UiDriver ui;
+  ui.app.open_main_menu();
+  ui.step(0);
+  auto pc_rows = [&] {
+    int n = 0;
+    for (const twill::InspectorField& f : ui.app.inspector_fields()) n += f.label == "UI size" || f.label == "Mouse and keys";
+    return n;
+  };
+  CHECK(ui.app.inspector_title() == "Main menu" && pc_rows() == 0);
+  ui.app.close_inspector();
+  ui.platform.is_computer = true;  // the same on a computer: both rows
+  ui.app.open_main_menu();
+  ui.step(0);
+  CHECK(pc_rows() == 2);
+  ui.app.close_inspector();
+  ui.platform.is_computer = false;
+  for (int z = 0; z < int(twill::Zoom::kCount); ++z) CHECK(ui.app.zoom(twill::Zoom(z)) == 0);
+  CHECK(ui.app.ui_size() == 100);
+}
+
 // The pointer in the piano roll: a click on an empty cell adds a note at once, a drag from its end
 // changes its length, a drag of the note moves it, a double click deletes it; a click and drag on
 // empty cells draws a note's length; Shift + a drag over empty cells selects; a right-click
@@ -7001,6 +7196,10 @@ int main(int argc, char** argv) {
       {"pointer_gestures", test_pointer_gestures},
       {"ui_pointer_panels", test_ui_pointer_panels},
       {"ui_pointer_double_click_opens_once", test_ui_pointer_double_click_opens_once},
+      {"view_zoom_maths", test_view_zoom_maths},
+      {"ui_pc_zoom_and_keys", test_ui_pc_zoom_and_keys},
+      {"ui_handheld_no_pc_rows", test_ui_handheld_no_pc_rows},
+      {"ui_pc_typing_names", test_ui_pc_typing_names},
       {"ui_pointer_roll", test_ui_pointer_roll},
       {"ui_touch_roll", test_ui_touch_roll},
       {"ui_pointer_arrangement", test_ui_pointer_arrangement},

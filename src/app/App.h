@@ -18,6 +18,7 @@
 #include "app/InputTracker.h"
 #include "app/Pointer.h"
 #include "app/Theme.h"
+#include "app/ViewZoom.h"
 #include "app/MidiSender.h"
 #include "engine/Resampler.h"
 #include "engine/Engine.h"
@@ -113,6 +114,17 @@ class App {
   float u(float units) const { return units * scale_; }
   float scale_value() const { return scale_; }
 
+  // On a computer: the arrangement's and the roll's zoom (ViewZoom.h), kept in settings.txt
+  // ("view.*"), and the size of everything ("UI size", a percentage of the screen's own scale).
+  int zoom(Zoom z) const { return zoom_[int(z)]; }
+  bool set_zoom(Zoom z, int step);  // clamped and kept; false if it didn't change
+  int ui_size() const { return ui_size_; }
+  void set_ui_size(int percent);  // one of kUiSizes
+  static constexpr int kUiSizes[] = {75, 90, 100, 110, 125, 150, 175, 200};
+  // A computer keyboard's shortcuts (Platform.h, Command), as they come.
+  void command(Command c);
+  // The mouse and keys on a computer: Menu > Help, and F1.
+  void open_pc_help();
   int track() const { return track_; }
   // Clipboards: notes (starts relative to the first) from the roll, and a clip from the arrangement.
   std::vector<Note>& note_clipboard() { return note_clipboard_; }
@@ -486,6 +498,9 @@ class App {
   uint64_t unused_checked_us_ = 0;
   InputTracker input_;
   float scale_ = 1;
+  float platform_scale_ = 1;  // the platform's own, which scale_ follows (times ui_size_)
+  int ui_size_ = 100;
+  int zoom_[int(Zoom::kCount)] = {};
   View view_ = View::Arrangement;
   int track_ = 0;
   std::vector<Placement> open_;  // per track: the placement the roll shows (clip_id 0: none)
@@ -514,6 +529,8 @@ class App {
 
   // Name editing (a character at a time, with the d-pad).
   bool name_edit_ = false;
+  std::string typed_;   // this frame's typing from a computer keyboard, for the name editor
+  int erase_back_ = 0;  // and its Backspaces
   int name_track_ = -1;  // the track being named; -1: the song
   bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
   void load_sound_preset(int track, const Track& sound, const std::string& name);

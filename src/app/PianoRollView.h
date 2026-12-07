@@ -13,6 +13,8 @@
 //
 // Zooming changes the grid step and keeps cells the same width, so the cursor always moves one
 // cell. In scale mode ("fold") only the scale's notes get rows (plus any notes already off-scale).
+// On a computer the cells can also be drawn wider and the rows taller (Ctrl + wheel, Alt + wheel,
+// Ctrl + plus / minus, Ctrl + Up / Down: App::zoom), which changes nothing but their size.
 #pragma once
 #include <vector>
 
@@ -49,6 +51,12 @@ class PianoRollView {
   // from key to key; the ruler moves the cursor (and playback there, while playing); the lane strip takes a tap or a drag for its values. The wheel and two
   // fingers scroll, Shift + wheel across; a pinch zooms the grid.
   void pointer(const Gesture& g);
+  // A computer's zoom: `steps` wider cells (or, `tall`, taller rows), about the pixel `at` across
+  // (or down) the grid; -1: about the cursor. Home: the cursor to the clip's start. Ctrl + D: the
+  // selected notes (or the one under the cursor) copied again right after themselves.
+  void zoom_by(bool tall, int steps, int at = -1);
+  void go_home();
+  void duplicate();
   void let_go();  // a key the pointer holds down: let go of (leaving the roll)
   int key_held() const { return key_held_; }
   // For tests: where a cell is drawn, a note, and the lane strip (empty when not shown).
@@ -124,6 +132,7 @@ class PianoRollView {
   bool drag_add_ = false;  // Shift: an area adds to the selection
   bool area_ = false;      // the area is drawn (y_anchor_* to the cursor)
   float scroll_rows_ = 0, scroll_cells_ = 0, pinch_ = 0;  // what's left over, below a row or a cell
+  float zoom_wheel_ = 0;  // Ctrl or Alt + wheel: what's left over, below a step
   uint32_t tap_added_ = 0;  // the note the last press added: a double click's second leaves it
   bool pointer_group_ = false;  // an undo group the pointer began, ended when it's let go of
   bool pressed_empty_ = false;  // a finger went down on an empty cell: its tap adds a note

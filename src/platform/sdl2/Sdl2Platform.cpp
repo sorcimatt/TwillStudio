@@ -135,12 +135,20 @@ struct KeyBinding {
   uint32_t button;
 };
 // Desktop keyboard layout.
+// The keys that make a shortcut: Ctrl, and on a Mac Cmd too (elsewhere the Windows key is the system's).
+#ifdef __APPLE__
+constexpr uint16_t kShortcutMod = KMOD_CTRL | KMOD_GUI;
+#else
+constexpr uint16_t kShortcutMod = KMOD_CTRL;
+#endif
+
 const KeyBinding kKeys[] = {
     {SDLK_UP, kUp},       {SDLK_DOWN, kDown},     {SDLK_LEFT, kLeft},  {SDLK_RIGHT, kRight},
     {SDLK_x, kA},         {SDLK_z, kB},           {SDLK_s, kX},        {SDLK_a, kY},
     {SDLK_q, kL},         {SDLK_w, kR},           {SDLK_1, kL2},       {SDLK_2, kR2},
     {SDLK_RETURN, kStart}, {SDLK_SPACE, kStart},  {SDLK_TAB, kSelect}, {SDLK_RSHIFT, kSelect},
     {SDLK_ESCAPE, kMenu},
+    {SDLK_DELETE, kB},    {SDLK_BACKSPACE, kB},  // delete, as B does (a computer's only)
     // The keypad's arrows. Safari reports the Mac's arrow keys as keypad keys (macOS flags them
     // that way), and SDL's web port passes that on.
     {SDLK_KP_8, kUp},     {SDLK_KP_2, kDown},     {SDLK_KP_4, kLeft},  {SDLK_KP_6, kRight},
@@ -204,6 +212,11 @@ bool Sdl2Platform::init() {
   // A click on the window while another app is in front acts as well as bringing Twill forward
   // (otherwise the first click back from another app does nothing).
   SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#if defined(_WIN32) && SDL_VERSION_ATLEAST(2, 24, 0)
+  // Windows' display scaling (125%, 150%...): drawn sharp at the screen's own pixels, the UI scaled
+  // up to match (update_size), instead of a small picture blown up blurry by Windows.
+  SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
+#endif
 #endif
   log("starting SDL");
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) {
@@ -252,8 +265,18 @@ bool Sdl2Platform::init() {
                                mode.w, mode.h, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN);
     name_ = "SDL2 handheld";
   } else {
-    window_ = SDL_CreateWindow("Twill Studio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280,
-                               800, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_SHOWN);
+    // Most of the screen (less what the taskbar takes), at least as big as the handheld's layout
+    // needs when it fits: a computer has room to show more bars and notes.
+    int ww = 1280, wh = 800;
+#if !defined(__EMSCRIPTEN__)
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+      ww = std::max(std::min(1280, usable.w), usable.w * 85 / 100);
+      wh = std::max(std::min(800, usable.h), usable.h * 85 / 100);
+    }
+#endif
+    window_ = SDL_CreateWindow("Twill Studio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh,
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_SHOWN);
 #ifdef __EMSCRIPTEN__
     name_ = "SDL2 web";
 #else
@@ -491,12 +514,43 @@ void Sdl2Platform::poll_input(InputState& out) {
     switch (e.type) {
       case SDL_QUIT: quit_ = true; break;
       case SDL_KEYDOWN:
-      case SDL_KEYUP:
+      case SDL_KEYUP: {
+        // On a computer, with Ctrl, Alt or Cmd held a key is a shortcut, not a button (Ctrl+Z
+        // mustn't also be B, delete). Letting go always lets go of the button. A handheld's keys
+        // work as they always have.
+        const SDL_Keycode sym = e.key.keysym.sym;
+        const bool modified = !handheld_ && (e.key.keysym.mod & (kShortcutMod | KMOD_ALT)) != 0;
+        if (handheld_ && (sym == SDLK_DELETE || sym == SDLK_BACKSPACE)) break;
+        // Typing a name: the letters are text; these few keys are its buttons.
+        const uint32_t typing_button = sym == SDLK_RETURN || sym == SDLK_KP_ENTER ? kA
+                                       : sym == SDLK_ESCAPE                     ? kB
+                                       : sym == SDLK_TAB                        ? kX
+                                       : sym == SDLK_DELETE                     ? kY
+                                       : sym == SDLK_LEFT                       ? kLeft
+                                       : sym == SDLK_RIGHT                      ? kRight
+                                       : sym == SDLK_UP                         ? kUp
+                                       : sym == SDLK_DOWN                       ? kDown
+                                                                                : 0;
+        if (e.type == SDL_KEYUP && (typing_keys_ & typing_button)) {  // pressed while typing
+          keys_ &= ~typing_button;
+          typing_keys_ &= ~typing_button;
+        }
+        if (typing_ && e.type == SDL_KEYDOWN) {
+          if (!modified) keys_ |= typing_button, typing_keys_ |= typing_button;
+          if (sym == SDLK_BACKSPACE) commands_.push_back(Command::EraseBack);
+          keyboard_last_ = true;
+          break;
+        }
+        if (e.type == SDL_KEYDOWN && !handheld_) take_shortcut(e.key);
         for (const KeyBinding& k : kKeys)
-          if (k.key == e.key.keysym.sym) {
-            if (e.type == SDL_KEYDOWN) keys_ |= k.button, keyboard_last_ = true;
-            else keys_ &= ~k.button;
+          if (k.key == sym) {
+            if (e.type == SDL_KEYDOWN && !modified) keys_ |= k.button, keyboard_last_ = true;
+            else if (e.type == SDL_KEYUP) keys_ &= ~k.button;
           }
+        break;
+      }
+      case SDL_TEXTINPUT:
+        if (typing_) text_ += e.text.text;
         break;
       case SDL_CONTROLLERBUTTONDOWN:  // (not stick motion: a resting stick's noise would flip it)
         keyboard_last_ = false;
@@ -514,6 +568,10 @@ void Sdl2Platform::poll_input(InputState& out) {
         break;
       case SDL_WINDOWEVENT:
         if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) update_size();
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        // Moved to a screen with another scaling: the pixels per point change, not the size.
+        if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) update_size();
+#endif
         break;
       case SDL_MOUSEBUTTONDOWN:
       case SDL_MOUSEBUTTONUP:
@@ -531,6 +589,54 @@ void Sdl2Platform::poll_input(InputState& out) {
   out.quit_requested = quit_;
   out.pointer.swap(pointer_);
   pointer_.clear();
+  out.commands.swap(commands_);
+  commands_.clear();
+  out.text.swap(text_);
+  text_.clear();
+}
+
+void Sdl2Platform::set_typing(bool on) {
+  on = on && !handheld_;
+  if (on == typing_) return;
+  typing_ = on;
+  if (on) SDL_StartTextInput();
+  else SDL_StopTextInput();
+  text_.clear();
+}
+
+void Sdl2Platform::take_shortcut(const SDL_KeyboardEvent& k) {
+  const SDL_Keycode key = k.keysym.sym;
+  const uint16_t mod = k.keysym.mod;
+  const bool ctrl = (mod & kShortcutMod) != 0, shift = (mod & KMOD_SHIFT) != 0;
+  auto add = [&](Command c, bool repeats = false) {
+    if (k.repeat && !repeats) return;  // held: only the zooms go on
+    commands_.push_back(c);
+    keyboard_last_ = true;
+  };
+  if (key == SDLK_F1) return add(Command::Help);
+  if (key == SDLK_HOME && !ctrl) return add(Command::Home);
+#ifndef __EMSCRIPTEN__
+  if (key == SDLK_F11 && !k.repeat) {  // full screen, and back
+    const bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP;
+    SDL_SetWindowFullscreen(window_, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    return;
+  }
+#endif
+  if (!ctrl) return;
+  const bool plus = key == SDLK_PLUS || key == SDLK_EQUALS || key == SDLK_KP_PLUS;
+  const bool minus = key == SDLK_MINUS || key == SDLK_KP_MINUS;
+  if (plus) return add(shift ? Command::UiBigger : Command::Wider, true);
+  if (minus) return add(shift ? Command::UiSmaller : Command::Narrower, true);
+  if (key == SDLK_0 || key == SDLK_KP_0) return add(Command::ZoomReset);
+  if (key == SDLK_UP) return add(Command::Taller, true);
+  if (key == SDLK_DOWN) return add(Command::Shorter, true);
+  if (key == SDLK_s) return add(Command::Save);
+  if (key == SDLK_z) return add(shift ? Command::Redo : Command::Undo);
+  if (key == SDLK_y) return add(Command::Redo);
+  if (key == SDLK_c) return add(Command::Copy);
+  if (key == SDLK_v) return add(Command::Paste);
+  if (key == SDLK_d) return add(Command::Duplicate);
+  if (key == SDLK_a) return add(Command::SelectAll);
 }
 
 void Sdl2Platform::take_pointer(const SDL_Event& e) {
@@ -546,7 +652,10 @@ void Sdl2Platform::take_pointer(const SDL_Event& e) {
   // Window points to display pixels (2 to 1 on a Retina display).
   const float sx = float(size_.w) / ww, sy = float(size_.h) / wh;
   PointerEvent p;
-  p.shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
+  const SDL_Keymod mods = SDL_GetModState();
+  p.shift = (mods & KMOD_SHIFT) != 0;
+  p.ctrl = (mods & kShortcutMod) != 0;
+  p.alt = (mods & KMOD_ALT) != 0;
   const uint32_t now = SDL_GetTicks();
   switch (e.type) {
     case SDL_FINGERDOWN:

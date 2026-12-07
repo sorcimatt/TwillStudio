@@ -105,8 +105,18 @@ class NullPlatform : public Platform {
     out.held = held_;
     out.pointer.swap(pointer);
     pointer.clear();
+    out.commands.swap(commands);
+    commands.clear();
+    out.text.swap(text);
+    text.clear();
   }
+  void set_typing(bool on) override { typing = on; }
+  std::string text;     // typed: handed over at the next poll
+  bool typing = false;  // as the app last asked
   std::vector<PointerEvent> pointer;  // handed over at the next poll
+  std::vector<Command> commands;      // likewise
+  bool is_computer = false;           // computer(): as a desktop window, for tests
+  bool computer() const override { return is_computer; }
   const char* controller_name() const override { return "none"; }
   // Paths inside the data folder ("/null/...") are stored relative to it, like real ones.
   static std::string rel(const char* path) {

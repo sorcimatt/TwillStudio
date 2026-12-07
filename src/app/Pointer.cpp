@@ -44,6 +44,8 @@ void PointerTracker::update(const std::vector<PointerEvent>& events, uint64_t no
       g.kind = Gesture::Wheel;
       g.source = e.source;
       g.shift = e.shift;
+      g.ctrl = e.ctrl;
+      g.alt = e.alt;
       g.x = g.start_x = e.x;
       g.y = g.start_y = e.y;
       g.wheel_x = e.wheel_x;

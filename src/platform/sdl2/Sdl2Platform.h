@@ -69,6 +69,8 @@ class Sdl2Platform : public Platform {
   bool prefers_long_audio_buffer() const override;
   bool can_quit() const override;
   bool keyboard_labels() const override { return !handheld_ && keyboard_last_; }
+  bool computer() const override { return !handheld_; }
+  void set_typing(bool on) override;
   // Get new songs: on a Linux handheld (NextUI's Syncthing pak); a PC syncs by itself.
   std::unique_ptr<SyncHost> make_sync_host() override;
   std::string sync_folder() const override;
@@ -193,6 +195,12 @@ class Sdl2Platform : public Platform {
   uint32_t keys_ = 0;
   bool quit_ = false;
   std::vector<PointerEvent> pointer_;  // since the last poll
+  std::vector<Command> commands_;      // keyboard shortcuts since the last poll (desktop only)
+  std::string text_;                   // typed since the last poll, while typing_
+  bool typing_ = false;
+  uint32_t typing_keys_ = 0;           // buttons pressed by typing keys (Enter, Esc...): let go on key up
+  // A key typed with Ctrl, Alt or the function keys: a shortcut, if it's one (desktop only).
+  void take_shortcut(const SDL_KeyboardEvent& k);
 #ifndef TWILL_HANDHELD
   uint32_t last_touch_ms_ = 0;         // a browser follows a tap with a mouse click of its own
 #endif

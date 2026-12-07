@@ -50,12 +50,38 @@ struct PointerEvent {
   int x = 0, y = 0;
   float wheel_x = 0, wheel_y = 0;  // Wheel: notches, positive right and up (away from the user)
   bool shift = false;  // a keyboard's Shift held
+  bool ctrl = false;   // Ctrl (Cmd on a Mac) held: the wheel zooms
+  bool alt = false;    // Alt held: the wheel makes rows taller or shorter
+};
+
+// A computer keyboard's shortcuts (Ctrl+S, Ctrl+Z...): what they ask for, whatever the keys. Only a
+// desktop sends them; a handheld has its buttons alone.
+enum class Command : uint8_t {
+  Save,
+  Undo,
+  Redo,
+  Copy,
+  Paste,
+  Duplicate,
+  SelectAll,
+  Wider,      // zoom in time (Ctrl + plus)
+  Narrower,   // zoom out time (Ctrl + minus)
+  Taller,     // taller rows (Ctrl + Up)
+  Shorter,    // shorter rows (Ctrl + Down)
+  ZoomReset,  // Ctrl + 0
+  Home,       // back to the start
+  Help,       // F1: the mouse and keys
+  UiBigger,   // Ctrl + Shift + plus: everything bigger
+  UiSmaller,  // Ctrl + Shift + minus
+  EraseBack,  // Backspace while typing a name: the letter before the cursor
 };
 
 struct InputState {
   uint32_t held = 0;          // Button bits currently down
   bool quit_requested = false;  // window closed, OS asked us to quit
   std::vector<PointerEvent> pointer;  // in the order they happened
+  std::vector<Command> commands;      // keyboard shortcuts, in the order they were typed
+  std::string text;                   // typed while set_typing(true): UTF-8, as typed
 };
 
 // Called on the audio thread with interleaved stereo float frames to fill.
@@ -135,6 +161,13 @@ class Platform {
   // True while the buttons come from a computer keyboard (the last button pressed was a key), so
   // on-screen hints should name keys rather than the handheld's buttons. Never on a handheld.
   virtual bool keyboard_labels() const { return false; }
+  // A window on a computer, with a mouse and keyboard: the app offers its UI size, zoom and the
+  // mouse-and-keys page. Never on a handheld.
+  virtual bool computer() const { return false; }
+  // A name being typed on a computer's keyboard: letters come as InputState::text instead of as
+  // buttons; Enter is A (done), Esc is B (cancel), Delete is Y (the letter under the cursor), Tab
+  // is X (a made-up or the next part name), Backspace is Command::EraseBack, the arrows stay arrows.
+  virtual void set_typing(bool on) { (void)on; }
 
   // Files. A path is relative to the app's data folder unless it starts with '/'. write_file
   // replaces the file whole or not at all.
