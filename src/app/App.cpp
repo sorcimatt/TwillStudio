@@ -349,6 +349,12 @@ void App::pump_loads() {
         p_.log("multisample %s: %s", r.path.c_str(), r.error.c_str());
       }
       ++loads_done_;
+      if (notice_pick_.path == r.path) {
+        const int track = notice_pick_.track;
+        notice_pick_ = Pick();
+        if (r.preset && track >= 0 && track < int(project_.tracks.size()) && project_.tracks[size_t(track)].sampler.preset == r.path)
+          preset_notice(track, r.path, *r.preset);
+      }
       if (pick_.path == r.path) {
         const int track = pick_.track;
         pick_ = Pick();
@@ -396,6 +402,11 @@ void App::apply_pick(int track, const std::string& path, const Multisample& m) {
   t.sampler.preset = path;
   apply_preset_envelope(t, m);
   history_.change_track(track, t);
+  preset_notice(track, path, m);
+}
+
+void App::preset_notice(int track, const std::string& path, const Multisample& m) {
+  const Track& t = project_.tracks[size_t(track)];
   const int missing = multisample_missing(path);
   // A track playing one note at a time can't play chords on it: worth saying, though how the
   // preset will be played is the user's choice, so the voices are left alone.
@@ -485,9 +496,15 @@ void App::check_soundfonts() {
   for (const Track& t : project_.tracks) {
     std::string file;
     int bank = 0, program = 0;
-    if (!parse_sf2_preset_ref(t.sampler.preset, file, bank, program)) continue;
+    if (t.instrument != InstrumentType::Sampler || t.sampler.mode != SamplerMode::Multi ||
+        !parse_sf2_preset_ref(t.sampler.preset, file, bank, program))
+      continue;
     std::vector<uint8_t> first;
-    if (p_.read_file_range(file.c_str(), 0, 1, first)) continue;
+    if (p_.read_file_range(file.c_str(), 0, 1, first)) {  // there: what failed before is tried again
+      sf2_index_errors_.erase(file);
+      retry_multisample(t.sampler.preset);
+      continue;
+    }
     ++tracks;
     const std::string name = file.substr(file.find_last_of('/') + 1);
     if (std::find(missing.begin(), missing.end(), name) == missing.end()) missing.push_back(name);
@@ -496,10 +513,9 @@ void App::check_soundfonts() {
   std::string names;
   for (size_t i = 0; i < missing.size(); ++i)
     names += (i == 0 ? "" : i + 1 == missing.size() ? " and " : ", ") + missing[i];
-  message("SoundFont " + names + (missing.size() == 1 ? " isn't" : " aren't") + " in the soundfonts folder: " +
+  soundfont_warning_ = ("SoundFont " + names + (missing.size() == 1 ? " isn't" : " aren't") + " in the soundfonts folder: " +
           std::to_string(tracks) + (tracks == 1 ? " track is" : " tracks are") + " silent until " +
-          (missing.size() == 1 ? "it's" : "they're") + " put back",
-          8);
+          (missing.size() == 1 ? "it's" : "they're") + " put back");
 }
 
 void App::show_notice(std::string title, std::string text) {
@@ -1307,9 +1323,9 @@ void App::replace_project(Project p) {
   open_.assign(project_.tracks.size(), Placement{});
   track_ = 0;
   validate_open_clips();
+  check_soundfonts();  // before the engine asks for its presets: one that's back is loaded afresh
   sync_engine();
   invalidate_all();
-  check_soundfonts();
 }
 
 bool App::load_project_file(const std::string& name) {
@@ -2165,6 +2181,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (p_.keyboard_labels() != keyboard_labels_) {
     keyboard_labels_ = p_.keyboard_labels();
     invalidate_all();
+  }
+  if (!soundfont_warning_.empty()) {  // after what opening the song said, joined to it
+    const std::string said = now < message_until_us_ ? message_ : std::string();
+    message(said.empty() ? soundfont_warning_ : said + ". " + soundfont_warning_, 8);
+    soundfont_warning_.clear();
   }
   if (quick_start_pending_) {  // after the labels: it names buttons or keys
     quick_start_pending_ = false;

@@ -115,6 +115,7 @@ struct Sf2BuildZone {
   int attenuation = 0;          // centibels
   int release_tc = -12000;      // timecents
   bool loop = false;
+  int filter_fc = 13500;        // absolute cents; under 13500: a filter (which isn't played)
 };
 struct Sf2BuildPreset {
   std::string name;

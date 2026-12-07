@@ -324,8 +324,14 @@ class App {
   // Drops presets waiting to load that no track uses now (a sound tried and passed over in the
   // picker), so running down a list doesn't queue a load for each.
   void drop_unused_loads();
-  // Says so when a track's SoundFont isn't in the soundfonts folder (a song opened, the app started).
+  // When a song opens or the app starts: a multisampler track's SoundFont that isn't in the
+  // soundfonts folder is said (in the next frame, after what the opening says itself), and one
+  // that is there again is loaded afresh.
   void check_soundfonts();
+  // What picking a preset says: its name, or a notice of what in it isn't played. A preset kept in
+  // the sound picker before its samples are in says it once they are.
+  void preset_notice(int track, const std::string& path, const Multisample& m);
+  void notice_when_loaded(int track, const std::string& path) { notice_pick_ = Pick{track, path}; }
   // Memory for samples: what's loaded, and what the platform allows (0: no limit).
   size_t sample_budget() const { return p_.sample_budget(); }
   // A note over the screen, a title and a paragraph, until A or B.
@@ -416,6 +422,7 @@ class App {
 
   void pump_loads();  // takes a finished preset load, and starts the next
   void apply_pick(int track, const std::string& path, const Multisample& m);
+  std::string soundfont_warning_;  // check_soundfonts' message, shown in the next frame
   void draw_notice(Canvas& c);
   void sync_engine();
   void autosave(bool force);
@@ -527,7 +534,7 @@ class App {
   struct Pick {
     int track = -1;
     std::string path;
-  } pick_;
+  } pick_, notice_pick_;
   uint64_t loads_done_ = 0, synced_loads_ = ~0ull;  // a finished load changes what the engine plays
   uint64_t load_redraw_us_ = 0;
   std::string notice_title_, notice_text_;

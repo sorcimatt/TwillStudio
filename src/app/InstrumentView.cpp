@@ -826,6 +826,9 @@ void InstrumentView::browser_input() {
 // --- Sound picker -----------------------------------------------------------------------------
 
 void InstrumentView::open_picker() {
+  // A SoundFont that couldn't be read is tried again (its file may have arrived since).
+  const std::string& preset = app_.project().tracks[size_t(app_.track())].sampler.preset;
+  if (is_sf2_ref(preset)) app_.retry_multisample(preset);
   picker_groups_ = sound_picker_groups(app_);
   int g = -1, i = -1;
   find_in_picker(picker_groups_, app_.project().tracks[size_t(app_.track())], g, i);
@@ -949,7 +952,14 @@ void InstrumentView::picker_input() {
     if (in.pressed(kY)) app.audition(track, audition_note());
     if (in.pressed(kA)) {
       picker_edits_ = 0;  // kept
-      app.message("Sound: " + app.sound_summary(app.project().tracks[size_t(track)]));
+      const Track& kept = app.project().tracks[size_t(track)];
+      app.message("Sound: " + app.sound_summary(kept));
+      // A SoundFont preset: what in it isn't played, as for a library preset (now, or once loaded).
+      if (g.items[size_t(pick_item_)].kind == PickerItem::Kind::SoundFont && is_sf2_ref(kept.sampler.preset)) {
+        const std::string ref = kept.sampler.preset;
+        if (const Multisample* m = app.load_multisample(ref)) app.preset_notice(track, ref, *m);
+        else app.notice_when_loaded(track, ref);
+      }
       return close();
     }
     if (in.pressed(kB)) {

@@ -364,10 +364,12 @@ bool sf2_preset_multisample(const Sf2Index& index, const std::string& file, int 
       header_of.push_back(int(si));
       Envelope env;
       env.attack = timecents_s(val(kAttackVol, -12000) + add(kAttackVol));
-      env.decay = timecents_s(val(kDecayVol, -12000) + add(kDecayVol));
+      // SoundFont's decay and release times are for a fall of 100 dB; the track's envelope falls
+      // 40 dB in its times (VoiceDsp.h): the same slope is 0.4 of the time.
+      env.decay = 0.4f * timecents_s(val(kDecayVol, -12000) + add(kDecayVol));
       const int sus = std::max(0, val(kSustainVol, 0) + add(kSustainVol));
       env.sustain = sus >= 1000 ? 0.0f : float(std::pow(10.0, -sus / 200.0));
-      env.release = timecents_s(val(kReleaseVol, -12000) + add(kReleaseVol));
+      env.release = 0.4f * timecents_s(val(kReleaseVol, -12000) + add(kReleaseVol));
       envelopes.push_back(env);
       filter |= val(kFilterFc, 13500) + add(kFilterFc) < 13500;
       for (int g : {kModLfoToPitch, kVibLfoToPitch, kModEnvToPitch, kModLfoToFilter, kModEnvToFilter, kModLfoToVolume})
@@ -566,6 +568,7 @@ std::vector<uint8_t> build_sf2(const std::vector<Sf2BuildSample>& samples, const
       if (z.attenuation) igen.u16(kAttenuation), igen.u16(z.attenuation), ++ig;
       igen.u16(kReleaseVol), igen.u16(z.release_tc & 0xffff), ++ig;
       if (z.loop) igen.u16(kSampleModes), igen.u16(1), ++ig;
+      if (z.filter_fc < 13500) igen.u16(kFilterFc), igen.u16(z.filter_fc), ++ig;
       igen.u16(kSampleId), igen.u16(z.sample), ++ig;
     }
   }
