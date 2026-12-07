@@ -1802,7 +1802,8 @@ void test_delay_divisions() {
     }
     return -1;
   };
-  CHECK_MSG(std::abs(first_echo(0, 4) - 3000) < 5, "1/32 at %d", first_echo(0, 4));          // an eighth of a beat
+  const int e32 = first_echo(0, 4);
+  CHECK_MSG(std::abs(e32 - 3000) < 5, "1/32 at %d (again: %d)", e32, first_echo(0, 4));  // an eighth of a beat
   CHECK_MSG(std::abs(first_echo(1, 3) - 72000) < 5, "a bar of 3/4 at %d", first_echo(1, 3));  // three beats
   // An older song: 1/4 was 4/6 of the range then; a lane at 1/2 was 1.
   twill::Project p = make_project();
@@ -7040,11 +7041,18 @@ int main(int argc, char** argv) {
     if (filter && !std::strstr(t.name, filter)) continue;
     int before = g_failures;
 #if defined(__x86_64__) || defined(__i386__)
-    const unsigned csr = __builtin_ia32_stmxcsr();  // the floating-point mode: rounding, denormals
+    // The floating-point modes (rounding, denormals, x87 precision): a test mustn't change them.
+    // MXCSR's low six bits only record what happened (inexact results...): not compared.
+    const unsigned csr = __builtin_ia32_stmxcsr() & ~0x3fu;
+    unsigned short cw = 0;
+    asm volatile("fnstcw %0" : "=m"(cw));
 #endif
     t.fn();
 #if defined(__x86_64__) || defined(__i386__)
-    if (__builtin_ia32_stmxcsr() != csr) std::printf("    note: MXCSR %04x -> %04x\n", csr, __builtin_ia32_stmxcsr());
+    unsigned short cw2 = 0;
+    asm volatile("fnstcw %0" : "=m"(cw2));
+    if ((__builtin_ia32_stmxcsr() & ~0x3fu) != csr || cw2 != cw)
+      std::printf("    note: MXCSR %04x -> %04x, x87 %04x -> %04x\n", csr, __builtin_ia32_stmxcsr() & ~0x3fu, cw, cw2);
 #endif
     std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
     ++run;
