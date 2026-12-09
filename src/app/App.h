@@ -25,6 +25,7 @@
 #include "engine/PlaitsVoice.h"
 #include "gfx/Canvas.h"
 #include "model/Edit.h"
+#include "model/MidiMap.h"
 #include "model/Multisample.h"
 #include "model/Sf2.h"
 #include "platform/Platform.h"
@@ -45,6 +46,7 @@ struct InspectorField {
   std::function<void()> press = nullptr;               // A; null if A does nothing
   bool heading = false;  // a section title: drawn as one, and the selection passes over it
   bool buttons = false;  // the label is a button combination ("Sel + X"), drawn as keycaps
+  ParamId param = kParamNone;  // the mix setting it changes, if it's one (a controller can learn it)
 };
 
 struct Hint {
@@ -340,6 +342,37 @@ class App {
   const std::string& notice_text() const { return notice_text_; }
   void free_unused_samples();  // every frame; checks twice a second
 
+  // A MIDI controller's knobs, faders and buttons (model/MidiMap.h; AppMidiControls.cpp). The map
+  // is the app's, kept in midimap.txt in the data folder (not in a song).
+  const MidiMap& midi_map() const { return midi_map_; }
+  // Select + Y in the sound or mixer view (or on an effect's row): the next knob or fader moved
+  // controls the setting selected. Pressed again for the same setting while waiting: the setting's
+  // control is forgotten.
+  void learn_selected();
+  bool learning_midi() const { return learn_.kind != MidiTarget::None; }
+  // Whether a knob moves a track's setting (-1: the mix's), for the small mark the sound and mixer
+  // views draw beside it: one of its own, or one on the current track's (if `track` is current).
+  bool has_knob(int track, ParamId id) const;
+  // Main menu > Set up a controller: a step at a time, "move knob 1", "press Play"..., each control
+  // learned as it's moved (or skipped), for the ready-made layout: knobs on the current track's
+  // sound, faders on track levels, the transport buttons, and the bank buttons on the track.
+  static constexpr const char* kSetupTitle = "Set up a controller";
+  void open_controller_setup();
+  bool controller_setup_open() const { return setup_step_ >= 0; }
+  int controller_setup_step() const { return setup_step_; }  // -1: closed; past the last: done
+  // The last message a controller sent, as the setup shows it ("CC 21 ch 1: 64"); "" if none yet.
+  std::string last_midi_text() const;
+  bool sustain_down() const { return sustain_; }
+  bool loop_off() const { return loop_off_; }
+  // The setup's steps, in order: what to move or press, and what it will do.
+  struct SetupStep {
+    std::string prompt;  // "Move knob 1"
+    std::string label;   // "Knob 1"
+    MidiTarget target;
+    bool button = false;  // a button: a note or a CC pressed; else a knob or fader (a CC)
+  };
+  static std::vector<SetupStep> controller_setup_steps();
+
 #if TWILL_PLUGINS
   // Plugin tracks (platform/Plugins.h). Each plays the instance in its slot: loaded the first time
   // a snapshot needs it, with the track's saved state, and kept while the engine may play it, as a
@@ -439,6 +472,45 @@ class App {
   bool confirm_discard(const char* what);
   void handle_name_edit();
   void handle_midi();
+  // MIDI controls (AppMidiControls.cpp).
+  void load_midi_map();
+  void save_midi_map();
+  void set_midi_mapping(const MidiMapping& m);  // into the map, saved
+  bool learn_feed(const MidiMessage& m);  // true: taken by Learn
+  bool setup_feed(const MidiMessage& m);  // true: taken by the setup
+  void setup_next();                      // the step after this one (or done)
+  void setup_panel();                     // its rows, as the steps stand
+  bool midi_control(const MidiMessage& m);  // a mapped control; true: taken, not played
+  void midi_value(size_t mapping, const MidiMessage& m);
+  void midi_action(MidiAction a);
+  void midi_live(const MidiMessage& m, bool to_midi_out);  // the pedal, the pitch wheel
+  void pedal_up();                        // notes held by the pedal let go (a few a frame)
+  // The pedal up and the pitch wheel centred, whatever the keyboard last said: all notes off (CC
+  // 120 or 123, a keyboard's panic), another song. A pedal that never came up can't hold notes on.
+  void reset_live_midi();
+  bool pedal_release_ = false;     // pedal_up() has notes still to let go
+  MidiMap midi_map_;
+  std::vector<Pickup> pickups_;  // per mapping in midi_map_.list
+  MidiTarget learn_;             // waiting for a control for this (None: not learning)
+  std::string learn_name_;
+  uint64_t learn_until_us_ = 0;
+  std::vector<SetupStep> setup_steps_;
+  std::vector<MidiSource> setup_got_;  // per step: what it learned (number -1: skipped / not yet)
+  int setup_step_ = -1;
+  MidiMessage last_in_;
+  bool have_last_in_ = false;
+  bool sustain_ = false;
+  std::vector<int8_t> pedal_held_ = std::vector<int8_t>(128, -1);  // the track a note let go of while the pedal is down sounds on; -1
+  float bend_ = 0;                 // the pitch wheel, in semitones
+  int bend_track_ = -1;            // the track it bends (the current one when it moved)
+  bool loop_off_ = false;          // a controller's Loop button turned the loop off
+  int keys_channel_ = 0;           // the channel keys were last played on (most keyboards: 1)
+  // midimap.txt as last read or written: it's read again when it changes on disk (Syncthing brings
+  // one learned on the other device), and before every change, so neither device's overwrites the
+  // other's.
+  std::string midi_map_text_;
+  uint64_t midi_map_checked_us_ = 0;
+  void refresh_midi_map();
   // Following an external clock: the engine's tempo, nudged to keep it in step with the master.
   void follow_clock();
   int64_t midi_now_us() const;  // the clock incoming MIDI is stamped with

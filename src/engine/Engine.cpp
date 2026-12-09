@@ -998,6 +998,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
   }
+  if (v.track < kMaxTracks) pitch_offset += live_bend_[tl].load(std::memory_order_relaxed);  // the pitch wheel
   if (grid_start) v.tone.set(set.tone, float(kSampleRate));
   float env_from = 1, env_to = 1;
   const bool use_adsr = v.instrument == InstrumentType::Sampler || set.tone.amp_mode == 1;

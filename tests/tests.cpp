@@ -4914,6 +4914,431 @@ std::vector<float> render_preset(const twill::Multisample& m, std::map<std::stri
   return out;
 }
 
+// --- MIDI controls (model/MidiMap.h, app/AppMidiControls.cpp) ---------------------------------
+
+void test_midi_map_file() {
+  using namespace twill;
+  // The file reads back as written, a header and one control a line; lines that don't read are
+  // skipped and counted; any channel when none is given.
+  const std::string text =
+      "# a comment\n"
+      "cc 21 ch 1 = sound 1\n"
+      "cc 1 = current 41   # the mod wheel\n"
+      "note 36 ch 10 = stop\n"
+      "cc 7 ch 2 = track 3 100\n"
+      "cc 20 ch 1 = master 304\n"
+      "cc 115 ch 1 = previous track\n"
+      "cc 999 = play\n"         // no such CC
+      "cc 22 ch 17 = play\n"    // no such channel
+      "cc 23 ch 1 = sound 9\n"  // no such slot
+      "cc 24 = master 41\n"     // not a mix setting
+      "cc 25 = current 7777\n"  // no such setting
+      "fader = play\n";
+  int bad = 0;
+  const MidiMap map = MidiMap::parse(text, &bad);
+  CHECK(bad == 6);
+  CHECK(map.list.size() == 6);
+  CHECK(map.list[0].source == (MidiSource{MidiSource::Cc, 0, 21}));
+  CHECK(map.list[0].target.kind == MidiTarget::Slot && map.list[0].target.slot == 0);
+  CHECK(map.list[1].source.channel == -1 && map.list[1].target.kind == MidiTarget::Current &&
+        map.list[1].target.param == kParamCutoff);
+  CHECK(map.list[2].source.kind == MidiSource::Note && map.list[2].source.channel == 9 &&
+        map.list[2].target.action == MidiAction::Stop);
+  CHECK(map.list[3].target.kind == MidiTarget::Track && map.list[3].target.track == 2 &&
+        map.list[3].target.param == kParamLevel);
+  CHECK(map.list[4].target.kind == MidiTarget::Master && map.list[4].target.param == kParamReverbSize);
+  CHECK(map.list[5].target.action == MidiAction::PrevTrack);
+  const MidiMap again = MidiMap::parse(map.text(), &bad);
+  CHECK(bad == 0 && again == map);
+  CHECK(map.text().rfind("# Twill Studio", 0) == 0);
+  // Finding a control: its CC on its channel (or any), a note on or off; nothing else.
+  CHECK(map.find(MidiMessage{0xB0, 21, 5}) == &map.list[0]);
+  CHECK(map.find(MidiMessage{0xB1, 21, 5}) == nullptr);  // channel 2
+  CHECK(map.find(MidiMessage{0xB5, 1, 5}) == &map.list[1]);
+  CHECK(map.find(MidiMessage{0x99, 36, 100}) == &map.list[2]);
+  CHECK(map.find(MidiMessage{0x89, 36, 0}) == &map.list[2]);
+  CHECK(map.find(MidiMessage{0x90, 36, 100}) == nullptr);
+  CHECK(map.find(MidiMessage{0xE0, 21, 64}) == nullptr);
+  // One control does one thing, one thing has one control.
+  MidiMap m = map;
+  MidiMapping again21;
+  again21.source = MidiSource{MidiSource::Cc, 0, 21};
+  again21.target.kind = MidiTarget::Action;
+  again21.target.action = MidiAction::Play;
+  m.set(again21);
+  CHECK(m.list.size() == 6 && m.find(MidiMessage{0xB0, 21, 127})->target.action == MidiAction::Play);
+  MidiMapping other;
+  other.source = MidiSource{MidiSource::Cc, 0, 50};
+  other.target = again21.target;
+  m.set(other);
+  CHECK(m.list.size() == 6 && !m.find(MidiMessage{0xB0, 21, 127}));
+  CHECK(m.forget(other.target) && m.list.size() == 5 && !m.forget(other.target));
+  // The map a controller starts with: the mod wheel on the cutoff.
+  const MidiMap d = MidiMap::defaults();
+  CHECK(d.list.size() == 1 && d.find(MidiMessage{0xB3, 1, 0}) && d.list[0].target.param == kParamCutoff);
+  // A sound's four main settings, and which settings a track has.
+  Track synth, sampler, multi, kit, out;
+  sampler.instrument = multi.instrument = kit.instrument = InstrumentType::Sampler;
+  multi.sampler.mode = SamplerMode::Multi;
+  kit.sampler.mode = SamplerMode::Kit;
+  out.instrument = InstrumentType::MidiOut;
+  CHECK(sound_slot_params(synth) == (std::vector<ParamId>{kParamHarmonics, kParamTimbre, kParamMorph, kParamCutoff}));
+  CHECK(sound_slot_params(sampler)[0] == kParamSampleStart);
+  CHECK(sound_slot_params(multi)[0] == kParamAttack);
+  CHECK(sound_slot_params(kit)[2] == kParamDrive);
+  CHECK(sound_slot_params(out).empty());
+  CHECK(param_applies(synth, kParamTimbre) && !param_applies(sampler, kParamTimbre));
+  CHECK(param_applies(sampler, kParamSampleStart) && !param_applies(synth, kParamSampleStart));
+  CHECK(param_applies(out, kParamLevel) && !param_applies(out, kParamCutoff) && !param_applies(out, kParamMidiCcA));
+  CHECK(param_applies(out, kParamReverbSize));
+}
+
+void test_midi_pickup() {
+  using namespace twill;
+  // A control far from the setting doesn't move it; reaching it, or passing it, takes it over.
+  Pickup p;
+  CHECK(!p.take(10, 0.5f, 0, 0.012f));
+  CHECK(!p.take(40, 0.5f, 0, 0.012f));
+  CHECK(p.take(70, 0.5f, 0, 0.012f));  // passed 0.5 between 40 and 70
+  p.written = 70 / 127.0f;
+  CHECK(p.take(20, 70 / 127.0f, 0, 0.012f));  // held: follows
+  p.written = 20 / 127.0f;
+  // Changed some other way (by hand, undo): reach it again first.
+  CHECK(!p.take(25, 0.9f, 0, 0.012f));
+  CHECK(p.take(127, 0.9f, 0, 0.012f));
+  p.written = 1;
+  // Another track: again.
+  CHECK(!p.take(126, 0.2f, 1, 0.012f));
+  // Near enough counts from the first move.
+  Pickup q;
+  CHECK(q.take(64, 64 / 127.0f + 0.005f, 3, 0.012f));
+}
+
+void test_midi_learn() {
+  using namespace twill;
+  UiDriver ui;
+  auto& midi = ui.platform.fake_midi.in;
+  // Nothing learned yet: the file isn't written, and a knob does nothing.
+  CHECK(ui.app.midi_map().list.size() == 1);
+  CHECK(!ui.platform.files.count(kMidiMapFile));
+  const float kick_level = ui.app.project().tracks[0].level;
+  midi.push_back(MidiMessage{0xB0, 21, 100});
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].level == kick_level);
+  // The mixer: the cursor on the Kick's level; Select + Y, then the knob.
+  ui.app.show(App::View::Mixer);
+  ui.step(0);
+  ui.tap(kY, kSelect);
+  CHECK(ui.app.learning_midi());
+  CHECK(ui.app.message_text().find("Kick Level") != std::string::npos);
+  midi.push_back(MidiMessage{0xB0, 21, 10});
+  ui.step(0);
+  CHECK(!ui.app.learning_midi());
+  CHECK(ui.app.project().tracks[0].level == kick_level);  // learning moves nothing
+  const MidiMapping* m = ui.app.midi_map().find(MidiMessage{0xB0, 21, 0});
+  CHECK(m && m->target.kind == MidiTarget::Track && m->target.track == 0 && m->target.param == kParamLevel);
+  CHECK(ui.platform.files.count(kMidiMapFile));
+  CHECK(ui.app.has_knob(0, kParamLevel) && !ui.app.has_knob(1, kParamLevel) && !ui.app.has_knob(0, kParamPan));
+  // Pickup: far below the level (0.9), nothing; passing it, the knob has it.
+  midi.push_back(MidiMessage{0xB0, 21, 30});
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].level == kick_level);
+  CHECK(ui.app.message_text().find("take it over") != std::string::npos);
+  midi.push_back(MidiMessage{0xB0, 21, 127});
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].level == 1.0f);
+  for (int v = 120; v >= 64; v -= 8) {
+    midi.push_back(MidiMessage{0xB0, 21, uint8_t(v)});
+    ui.step(0);
+  }
+  CHECK(std::fabs(ui.app.project().tracks[0].level - 64 / 127.0f) < 1e-4f);
+  // One turn, one undo step.
+  ui.tap(kB, kSelect);
+  CHECK(ui.app.project().tracks[0].level == kick_level);
+  // Undone: the knob waits to reach it again.
+  midi.push_back(MidiMessage{0xB0, 21, 60});
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].level == kick_level);
+  // The file holds it, and another start reads it back.
+  {
+    const std::vector<uint8_t>& f = ui.platform.files[kMidiMapFile];
+    CHECK(std::string(f.begin(), f.end()).find("cc 21 ch 1 = track 1 100") != std::string::npos);
+  }
+  // Select + Y twice: forgotten.
+  ui.tap(kY, kSelect);
+  ui.tap(kY, kSelect);
+  CHECK(!ui.app.midi_map().find(MidiMessage{0xB0, 21, 0}) && !ui.app.learning_midi());
+  // The sound view: a setting of the current track, whichever it is.
+  ui.app.show(App::View::Instrument);
+  ui.step(0);
+  InstrumentView& iv = ui.app.instrument();
+  for (int i = 0; i < 40 && iv.selected_param() != kParamTimbre; ++i) ui.tap(kDown);
+  CHECK(iv.selected_param() == kParamTimbre);
+  const float t0 = ui.app.project().tracks[0].macro.timbre;
+  ui.tap(kY, kSelect);
+  midi.push_back(MidiMessage{0xB2, 30, 0});
+  ui.step(0);
+  m = ui.app.midi_map().find(MidiMessage{0xB2, 30, 0});
+  CHECK(m && m->target.kind == MidiTarget::Current && m->target.param == kParamTimbre);
+  ui.app.set_track(3);
+  ui.step(0);
+  const float t3 = ui.app.project().tracks[3].macro.timbre;
+  for (int v = 0; v <= 127; v += 4) {  // sweeps past it: then the knob has it
+    midi.push_back(MidiMessage{0xB2, 30, uint8_t(v)});
+    ui.step(0);
+  }
+  midi.push_back(MidiMessage{0xB2, 30, 127});
+  ui.step(0);
+  CHECK(ui.app.project().tracks[3].macro.timbre == 1.0f && t3 != 1.0f);
+  CHECK(ui.app.project().tracks[0].macro.timbre == t0);
+  // Learn gives up when nothing comes.
+  ui.tap(kY, kSelect);
+  CHECK(ui.app.learning_midi());
+  ui.platform.advance_ms(11000);
+  ui.step(0);
+  CHECK(!ui.app.learning_midi());
+  // A row that isn't a setting: says so.
+  while (iv.selection() != 0) ui.tap(kUp);
+  ui.tap(kY, kSelect);
+  CHECK(!ui.app.learning_midi());
+  // midimap.txt holds the whole map, to read back at the next start.
+  {
+    const std::vector<uint8_t>& f = ui.platform.files[kMidiMapFile];
+    CHECK(MidiMap::parse(std::string(f.begin(), f.end())) == ui.app.midi_map());
+  }
+  // The mixer's master strip, and an effect's row: the mix.
+  ui.app.show(App::View::Mixer);
+  ui.step(0);
+  while (ui.app.mixer().strip() != int(ui.app.project().tracks.size())) ui.tap(kRight);  // the master
+  ui.tap(kY, kSelect);
+  midi.push_back(MidiMessage{0xB0, 40, 0});
+  ui.step(0);
+  m = ui.app.midi_map().find(MidiMessage{0xB0, 40, 0});
+  CHECK(m && m->target.kind == MidiTarget::Master && m->target.param == kParamMasterLevel);
+  const float master = ui.app.project().mix.master;
+  midi.push_back(MidiMessage{0xB0, 40, 127});  // passes it: the fader has it
+  ui.step(0);
+  CHECK(ui.app.project().mix.master != master && ui.app.has_knob(-1, kParamMasterLevel));
+  ui.tap(kX);  // the effects
+  CHECK(ui.app.inspector_open() && ui.app.inspector_fields()[0].param != kParamNone);
+  const ParamId fx = ui.app.inspector_fields()[0].param;
+  ui.tap(kY, kSelect);
+  midi.push_back(MidiMessage{0xB0, 41, 0});
+  ui.step(0);
+  m = ui.app.midi_map().find(MidiMessage{0xB0, 41, 0});
+  CHECK(m && m->target.kind == MidiTarget::Master && m->target.param == fx);
+  ui.tap(kB);
+  // The main menu in the arrangement: Select + Y copies as ever, and learns nothing.
+  ui.app.show(App::View::Arrangement);
+  ui.step(0);
+  ui.tap(kMenu);
+  CHECK(ui.app.inspector_open());
+  ui.tap(kY, kSelect);
+  CHECK(!ui.app.learning_midi());
+  ui.tap(kB);
+  // Learned on the other device, brought by Syncthing: read again within a few seconds.
+  const std::string synced = "cc 99 ch 2 = next track\n";
+  ui.platform.files[kMidiMapFile] = std::vector<uint8_t>(synced.begin(), synced.end());
+  ui.platform.advance_ms(3500);
+  ui.step(0);
+  CHECK(ui.app.midi_map().list.size() == 1 && ui.app.midi_map().find(MidiMessage{0xB1, 99, 127}));
+  // A change here keeps it, and writes both.
+  ui.app.show(App::View::Mixer);
+  ui.step(0);
+  ui.tap(kY, kSelect);
+  midi.push_back(MidiMessage{0xB0, 42, 0});
+  ui.step(0);
+  CHECK(ui.app.midi_map().list.size() == 2 && ui.app.midi_map().find(MidiMessage{0xB1, 99, 127}));
+}
+
+void test_midi_controller_setup() {
+  using namespace twill;
+  UiDriver ui;
+  ui.audio = true;
+  auto& midi = ui.platform.fake_midi.in;
+  auto send = [&](MidiMessage m) {
+    midi.push_back(m);
+    ui.step(0);
+  };
+  ui.tap(kMenu);
+  CHECK(ui.go_to_row(App::kSetupTitle));
+  ui.tap(kA);
+  CHECK(ui.app.controller_setup_open() && ui.app.inspector_title() == App::kSetupTitle);
+  const auto steps = App::controller_setup_steps();
+  CHECK(steps.size() == 20);
+  // Knobs 1-4: CCs 21-24; a knob still turning isn't taken for the next one, nor is a key.
+  for (int k = 0; k < 4; ++k) {
+    send(MidiMessage{0xB0, uint8_t(21 + k), 50});
+    send(MidiMessage{0xB0, uint8_t(21 + k), 52});
+    send(MidiMessage{0x90, 60, 100});
+    send(MidiMessage{0x80, 60, 0});
+  }
+  CHECK(ui.app.controller_setup_step() == 4);
+  CHECK(ui.app.engine().active_voices() == 0);  // the key played nothing meanwhile
+  // The pedal and the mod wheel aren't taken.
+  send(MidiMessage{0xB0, 64, 127});
+  send(MidiMessage{0xB0, 64, 0});
+  send(MidiMessage{0xB0, 1, 30});
+  CHECK(ui.app.controller_setup_step() == 4);
+  // Faders 1-4: CCs 41-44.
+  for (int k = 0; k < 4; ++k) send(MidiMessage{0xB0, uint8_t(41 + k), 0});
+  CHECK(ui.app.controller_setup_step() == 8);
+  CHECK(ui.app.last_midi_text() == "CC 44 ch 1: 0");
+  // A key on the keys' channel isn't taken for a button.
+  send(MidiMessage{0x90, 60, 100});
+  send(MidiMessage{0x80, 60, 0});
+  CHECK(ui.app.controller_setup_step() == 8);
+  CHECK(ui.app.message_text().find("That's a key") != std::string::npos);
+  // Play and Stop: CCs pressed (127) and let go (0); Record a note; Loop, rewind, forward CCs.
+  send(MidiMessage{0xB0, 116, 127});
+  send(MidiMessage{0xB0, 116, 0});
+  send(MidiMessage{0xB0, 117, 127});
+  send(MidiMessage{0xB0, 117, 0});
+  send(MidiMessage{0x99, 40, 100});
+  send(MidiMessage{0x89, 40, 0});
+  send(MidiMessage{0xB0, 113, 127});
+  send(MidiMessage{0xB0, 114, 127});
+  send(MidiMessage{0xB0, 115, 127});
+  CHECK(ui.app.controller_setup_step() == 14);
+  // The bank buttons send nothing on this keyboard: skipped, and the second bank's faders too.
+  CHECK(ui.go_to_row("Skip this one"));
+  ui.tap(kA, 0, 6);
+  CHECK(ui.app.controller_setup_step() == 20);
+  ui.tap(kB);
+  CHECK(!ui.app.inspector_open());
+  ui.step(0);
+  CHECK(!ui.app.controller_setup_open());
+  const MidiMap& map = ui.app.midi_map();
+  CHECK(map.list.size() == 15);  // the mod wheel, 4 knobs, 4 faders, 6 buttons
+  CHECK(map.find(MidiMessage{0xB0, 23, 0})->target.kind == MidiTarget::Slot);
+  CHECK(map.find(MidiMessage{0xB0, 42, 0})->target.track == 1);
+  CHECK(map.find(MidiMessage{0x99, 40, 1})->target.action == MidiAction::Record);
+  // Now they work: Play, Stop; Record arms recording.
+  send(MidiMessage{0xB0, 116, 127});
+  ui.step(0);  // the engine starts in its next block
+  CHECK(ui.app.engine().playing());
+  send(MidiMessage{0xB0, 116, 0});
+  // Forward a bar, rewind back.
+  for (int i = 0; i < 4; ++i) ui.step(0);
+  send(MidiMessage{0xB0, 115, 127});
+  ui.step(0);
+  const twill::Tick bar = ui.app.project().bar_ticks();
+  CHECK(ui.app.engine().position() >= bar);
+  send(MidiMessage{0xB0, 114, 127});
+  ui.step(0);
+  CHECK(ui.app.engine().position() < bar);
+  // Loop off, and on again.
+  send(MidiMessage{0xB0, 113, 127});
+  CHECK(ui.app.loop_off() && !ui.app.project().loop);
+  send(MidiMessage{0xB0, 113, 0});
+  send(MidiMessage{0xB0, 113, 127});
+  CHECK(!ui.app.loop_off() && ui.app.project().loop);
+  send(MidiMessage{0xB0, 117, 127});
+  ui.step(0);
+  CHECK(!ui.app.engine().playing());
+  for (int i = 0; i < 300; ++i) ui.step(0);  // the song's last notes die away
+  send(MidiMessage{0x99, 40, 100});
+  send(MidiMessage{0x89, 40, 0});
+  CHECK(ui.app.message_text().find("Recording from MIDI") != std::string::npos);
+  CHECK(ui.app.engine().active_voices() == 0);  // the button's note isn't played
+  // Knob 1 on a synth track: its Harmonics (a DX7 bank's patch); with pickup.
+  ui.app.set_track(4);
+  const float h = ui.app.project().tracks[4].macro.harmonics;
+  send(MidiMessage{0xB0, 21, uint8_t(std::lround(h * 127))});
+  send(MidiMessage{0xB0, 21, 127});
+  CHECK(ui.app.project().tracks[4].macro.harmonics == 1.0f);
+  // Fader 2: the Snare's level, whichever track is current.
+  send(MidiMessage{0xB0, 42, 0});
+  send(MidiMessage{0xB0, 42, 127});
+  CHECK(ui.app.project().tracks[1].level == 1.0f);
+}
+
+void test_midi_pedal_wheels() {
+  using namespace twill;
+  UiDriver ui;
+  ui.audio = true;
+  auto& midi = ui.platform.fake_midi.in;
+  auto send = [&](MidiMessage m) {
+    midi.push_back(m);
+    ui.step(0);
+  };
+  ui.app.set_track(7);  // the Pad: a long sound
+  // The sustain pedal: a key let go of sounds on until the pedal comes up.
+  send(MidiMessage{0xB0, 64, 127});
+  CHECK(ui.app.sustain_down());
+  send(MidiMessage{0x90, 60, 100});
+  send(MidiMessage{0x80, 60, 0});
+  for (int i = 0; i < 60; ++i) ui.step(0);  // a second
+  CHECK(ui.app.engine().active_voices() > 0);
+  send(MidiMessage{0xB0, 64, 0});
+  CHECK(!ui.app.sustain_down());
+  for (int i = 0; i < 400; ++i) ui.step(0);
+  CHECK(ui.app.engine().active_voices() == 0);
+  // A pedal that never comes up (127, and no 0): all notes off (a keyboard's panic) lets go.
+  send(MidiMessage{0xB0, 64, 127});
+  for (int k = 0; k < 70; ++k) {  // more notes than the engine takes commands in one block
+    send(MidiMessage{0x90, uint8_t(30 + k), 100});
+    midi.push_back(MidiMessage{0x80, uint8_t(30 + k), 0});
+  }
+  ui.step(0);
+  CHECK(ui.app.sustain_down() && ui.app.engine().active_voices() > 0);
+  send(MidiMessage{0xB0, 123, 0});
+  CHECK(!ui.app.sustain_down());
+  for (int i = 0; i < 400; ++i) ui.step(0);
+  CHECK(ui.app.engine().active_voices() == 0);
+
+  // The pitch wheel bends the current track, two semitones either way, and follows the track.
+  send(MidiMessage{0xE0, 127, 127});
+  CHECK(std::fabs(ui.app.engine().live_bend(7) - 2.0f) < 0.01f);
+  ui.app.set_track(6);
+  ui.step(0);
+  CHECK(ui.app.engine().live_bend(7) == 0 && std::fabs(ui.app.engine().live_bend(6) - 2.0f) < 0.01f);
+  send(MidiMessage{0xE0, 0, 64});
+  CHECK(ui.app.engine().live_bend(6) == 0);
+  send(MidiMessage{0xE0, 0, 0});
+  CHECK(std::fabs(ui.app.engine().live_bend(6) + 2.0f) < 0.01f);
+  send(MidiMessage{0xE0, 0, 64});
+  // A bent note is lower: the voice's pitch follows.
+  // The mod wheel: the current track's cutoff. Its filter is off: it comes on, a low-pass.
+  const Track& t = ui.app.project().tracks[6];
+  CHECK(t.tone.filter == FilterType::Off && t.tone.cutoff == 1.0f);
+  send(MidiMessage{0xB0, 1, 0});
+  CHECK(ui.app.project().tracks[6].tone.filter == FilterType::Off);  // far from it: nothing yet
+  send(MidiMessage{0xB0, 1, 127});
+  CHECK(ui.app.project().tracks[6].tone.filter == FilterType::LowPass);
+  send(MidiMessage{0xB0, 1, 0});
+  CHECK(ui.app.project().tracks[6].tone.cutoff == 0.0f);
+  // A MIDI Out track: the pedal, the wheel and a knob nothing learned go on to its synth.
+  Track out = ui.app.project().tracks[5];
+  out.instrument = InstrumentType::MidiOut;
+  out.midi_channel = 3;
+  ui.app.history().change_track(5, out);
+  ui.app.set_track(5);
+  ui.step(0);
+  ui.platform.fake_midi.sent.clear();
+  send(MidiMessage{0xB0, 64, 127});
+  send(MidiMessage{0xE0, 0, 80});
+  send(MidiMessage{0xB0, 74, 33});
+  send(MidiMessage{0xB0, 1, 99});  // the mod wheel's mapping is the synth's own there
+  const auto& sent = ui.platform.fake_midi.sent;
+  auto has = [&](uint8_t s, uint8_t d1, uint8_t d2) {
+    for (const MidiMessage& m : sent)
+      if (m.status == s && m.data1 == d1 && m.data2 == d2) return true;
+    return false;
+  };
+  CHECK(has(0xB3, 64, 127) && has(0xE3, 0, 80) && has(0xB3, 74, 33) && has(0xB3, 1, 99));
+  CHECK(ui.app.engine().live_bend(5) == 0);
+  send(MidiMessage{0xB0, 64, 0});
+  // Another song: no pedal or bend carried over.
+  ui.app.set_track(2);
+  send(MidiMessage{0xB0, 64, 127});
+  send(MidiMessage{0xE0, 127, 127});
+  CHECK(ui.app.sustain_down() && ui.app.engine().live_bend(2) != 0);
+  ui.app.new_project();
+  ui.step(0);
+  CHECK(!ui.app.sustain_down() && ui.app.engine().live_bend(2) == 0);
+}
+
 void test_sf2_benchmark() {
   auto now = [] { return std::chrono::steady_clock::now(); };
   auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -5051,6 +5476,7 @@ void test_ui_settings_order() {
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
   const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Render MIDI file, Music, Tempo, "
                            "Time signature, Swing, Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, "
+                           "Set up a controller, Controls learned, Forget learned controls, "
                            "Settings, Theme, New song names, Output boost, Audio buffer, Help, Quick start, Controls, About, "
                            "Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
@@ -8012,6 +8438,11 @@ int main(int argc, char** argv) {
       {"app_soundfont_missing", test_app_soundfont_missing},
       {"soundfont_song_compat", test_soundfont_song_compat},
       {"sf2_benchmark", test_sf2_benchmark},
+      {"midi_map_file", test_midi_map_file},
+      {"midi_pickup", test_midi_pickup},
+      {"midi_learn", test_midi_learn},
+      {"midi_controller_setup", test_midi_controller_setup},
+      {"midi_pedal_wheels", test_midi_pedal_wheels},
       {"ui_undo_delete_select_first", test_ui_undo_delete_select_first},
       {"ui_arrangement_steps_over_clips", test_ui_arrangement_steps_over_clips},
       {"ui_chiptune_preview_ends", test_ui_chiptune_preview_ends},

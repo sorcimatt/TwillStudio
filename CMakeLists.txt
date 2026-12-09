@@ -89,6 +89,7 @@ add_library(twill_core STATIC
   src/model/Multisample.cpp
   src/model/SfzPreset.cpp
   src/model/Sf2.cpp
+  src/model/MidiMap.cpp
   src/platform/Midi.cpp
   src/sync/Json.cpp
   src/sync/Sync.cpp
@@ -109,6 +110,7 @@ add_library(twill_core STATIC
   src/app/Recorder.cpp
   src/app/AppPointer.cpp
   src/app/AppDrop.cpp
+  src/app/AppMidiControls.cpp
   src/app/PianoKeys.cpp
   src/app/Paper.cpp
   src/app/Splash.cpp

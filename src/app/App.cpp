@@ -48,6 +48,7 @@ App::~App() = default;
 bool App::start() {
   platform_scale_ = scale_ = p_.ui_scale();
   load_settings();
+  load_midi_map();
   // A computer's own zoom and UI size (never set on a handheld: its layout stays as it is).
   static const char* const kZoomKeys[] = {"view.arrange_wide", "view.arrange_tall", "view.roll_wide", "view.roll_tall"};
   for (int z = 0; z < int(Zoom::kCount); ++z)
@@ -808,11 +809,13 @@ void App::open_controls() {
       {"Y", "listen"},
       {"X", "track settings"},
       {"Sel + Up / Down", "track"},
+      {"Sel + Y", "learn a knob for it"},
       {"MIXER", ""},
       {"A + D-pad", "change"},
       {"B", "reset"},
       {"Y", "listen"},
       {"X", "effects"},
+      {"Sel + Y", "learn a knob for it"},
       {"PANELS", ""},
       {"R1 + Left / Right", "bigger steps"},
       {"B or X", "close"},
@@ -1266,6 +1269,18 @@ void App::add_midi_fields(std::vector<InspectorField>& fields) {
                       last_edit_us_ = p_.micros();
                     }});
   fields.push_back({"MIDI devices", [this] { return p_.midi() ? p_.midi()->describe() : std::string("none"); }, nullptr});
+  // A controller's knobs, faders and buttons (AppMidiControls.cpp): the app's, not the song's.
+  fields.push_back({kSetupTitle, [] { return std::string(); }, nullptr, [this] { open_controller_setup(); }});
+  fields.push_back({"Controls learned", [this] { return std::to_string(midi_map_.list.size()); }, nullptr});
+  fields.push_back({"Forget learned controls", [] { return std::string(); }, nullptr, [this] {
+                      if (!confirm_twice("forget controls", "Press A again to forget every learned control")) return;
+                      refresh_midi_map();
+                      midi_map_ = MidiMap::defaults();
+                      pickups_.assign(midi_map_.list.size(), Pickup{});
+                      save_midi_map();
+                      invalidate_all();
+                      message("Learned controls forgotten (the mod wheel is on the cutoff again)", 3);
+                    }});
 }
 
 bool App::has_unsaved_changes() {
@@ -1315,6 +1330,7 @@ bool App::save_project_file() {
 
 void App::replace_project(Project p) {
   engine_->stop();
+  reset_live_midi();  // another song: no pedal or bend carried over
 #if TWILL_PLUGINS
   retire_plugins();  // its slots name other plugins in the new song
 #endif
@@ -1475,6 +1491,14 @@ void App::handle_midi() {
   // While a sample is being recorded, the keys are for the instrument being sampled (a USB synth is
   // often its MIDI input too): not played on the track, nor recorded into its clip.
   const bool sampling = view_ == View::Instrument && instrument_->recorder_open();
+  // Learn and the controller setup end when their time is up, or the setup's panel is closed.
+  if (learning_midi() && p_.micros() > learn_until_us_) {
+    learn_ = MidiTarget{};
+    message("No knob moved: nothing learned", 2);
+  }
+  if (setup_step_ >= 0 && (!inspector_open() || inspector_title_ != kSetupTitle)) setup_step_ = -1;
+  // midimap.txt learned on the other device arrives by Syncthing: read again when it changes.
+  if (p_.micros() - midi_map_checked_us_ > 3000000) refresh_midi_map();
   for (MidiMessage m : in) {
     // Clock, start, continue, stop and song position: followed if the project says so.
     if (m.status >= 0xF8 || m.status == 0xF2) {
@@ -1492,8 +1516,30 @@ void App::handle_midi() {
       if (a.kind != ClockFollower::Action::None) invalidate(top_bar_);
       continue;
     }
+    // A controller's knobs, faders, buttons, pedal and pitch wheel (AppMidiControls.cpp).
+    if (m.type() == 0xB0 || m.type() == 0x90 || m.type() == 0x80 || m.type() == 0xE0) {
+      last_in_ = m;
+      have_last_in_ = true;
+    }
+    if (setup_step_ >= 0 && setup_feed(m)) continue;
+    if (learning_midi() && learn_feed(m)) continue;
+    if (m.type() == 0xE0 || (m.type() == 0xB0 && m.data1 == 64)) {
+      midi_live(m, to_midi_out);
+      continue;
+    }
+    if (midi_control(m)) continue;
+    if (m.type() == 0xB0 && (m.data1 == 120 || m.data1 == 123)) {  // all sound / all notes off
+      reset_live_midi();
+      if (to_midi_out) port->send_except(MidiMessage{uint8_t(0xB0 | (cur->midi_channel & 15)), m.data1, m.data2}, m.source);
+      continue;
+    }
+    if (m.type() == 0xB0) {  // a control nothing has learned: on to a MIDI Out track's synth
+      if (to_midi_out) port->send_except(MidiMessage{uint8_t(0xB0 | (cur->midi_channel & 15)), m.data1, m.data2}, m.source);
+      continue;
+    }
     if (m.is_note_on() && sampling) continue;
     if (m.is_note_on()) {
+      keys_channel_ = m.channel();  // a key: the setup tells a button's note from one by its channel
       if (to_midi_out) {
         // A MIDI Out track: the note goes on to its channel, but not back to the device it came
         // from, which plays its own keys (and might echo, which would loop).
@@ -1501,6 +1547,10 @@ void App::handle_midi() {
         port->send_except(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
         live_out_[m.data1 & 127] = LiveOut{int8_t(ch), m.source};
       } else {
+        if (pedal_held_[m.data1 & 127] >= 0) {  // still sounding from the pedal: struck again
+          engine_->live_note(pedal_held_[m.data1 & 127], m.data1, 0);
+          pedal_held_[m.data1 & 127] = -1;
+        }
         engine_->live_note(track_, m.data1, m.data2);
       }
       const Tick ct = clip_time();
@@ -1517,6 +1567,8 @@ void App::handle_midi() {
       if (out.channel >= 0) {  // ends where it started, even if the track has changed since
         port->send_except(MidiMessage{uint8_t(0x80 | out.channel), m.data1, 0}, out.source);
         out.channel = -1;
+      } else if (sustain_) {
+        pedal_held_[m.data1 & 127] = int8_t(track_);  // sounds on until the pedal comes up
       } else {
         engine_->live_note(track_, m.data1, 0);
       }
@@ -1536,6 +1588,14 @@ void App::handle_midi() {
       }
     }
   }
+  if (pedal_release_) pedal_up();  // the rest of a pedalled run
+  // The pitch wheel bends the current track: another track chosen, the bend goes with it.
+  if (bend_track_ >= 0 && bend_track_ != track_) {
+    engine_->set_live_bend(bend_track_, 0);
+    bend_track_ = bend_ != 0 ? track_ : -1;
+    if (bend_track_ >= 0) engine_->set_live_bend(bend_track_, bend_);
+  }
+  if (setup_step_ >= 0 && !in.empty()) invalidate(inspector_rect_);
   follow_clock();
   // MIDI out (notes on MIDI Out tracks, and clock) comes from the engine, stamped to the sample.
   // With simulated time (tests) it goes straight out here; otherwise MidiSender's thread sends it.
@@ -2081,6 +2141,9 @@ void App::handle_global() {
     // Select + X: what Menu does, the settings of what the screen shows (Menu is awkward to reach
     // on some handhelds, or kept by the system).
     if (in.pressed(kX) && !name_edit_) toggle_screen_menu();
+    // Select + Y in the sound and mixer views, or on an effect's row: learn a knob for the setting.
+    const bool mix_row = inspector_open() && inspector_fields_[size_t(inspector_sel_)].param != kParamNone;
+    if (in.pressed(kY) && (mix_row || view_ == View::Mixer || view_ == View::Instrument)) learn_selected();
     // Copy and paste: Y copies, R pastes at the cursor.
     if (in.pressed(kY) || in.pressed(kR)) {
       if (view_ == View::PianoRoll) in.pressed(kY) ? roll_->copy() : roll_->paste();
@@ -2122,7 +2185,7 @@ void App::play_from(Tick position) {
     project_.loop_start = 0;
     project_.loop_end = std::max(project_.bar_ticks(), project_.round_up_to_bar(project_.song_end()));
   }
-  project_.loop = true;
+  project_.loop = !loop_off_;  // on, unless a controller's Loop button turned it off
   if (position < project_.loop_start || position >= project_.loop_end) position = project_.loop_start;
   ++transport_changes_;
   sync_engine();
@@ -2624,6 +2687,11 @@ void App::draw_top_bar(Canvas& c) {
       if (battery_.charging) draw_bolt(c, int(x_right), base - bolt_h, bolt_w, bolt_h, ink);
       c.text(fb, x_right + bolt, base, battery.c_str(), ink);
     }
+  }
+  if (sustain_ && !recording_ && !sampling_) {  // a keyboard's sustain pedal is down
+    x_right -= gap + fb.measure("PEDAL");
+    name_gap = gap;
+    c.text(fb, x_right, base, "PEDAL", theme_.text_secondary);
   }
   if (recording_ || sampling_) {
     x_right -= gap + fb.measure("REC");

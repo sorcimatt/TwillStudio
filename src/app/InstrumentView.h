@@ -64,6 +64,9 @@ class InstrumentView {
   int browser_selection() const { return bsel_; }
   int kit_slot() const { return kit_slot_; }
   int find_row(const char* label);  // -1 if there's none
+  // The setting selected, for a controller's knob to learn (Select + Y); none in the browser, the
+  // sound picker or the recorder, and on rows that aren't a setting.
+  ParamId selected_param();
   // A computer's tooltip for the setting under the mouse: its name and value, then what it's for.
   std::vector<std::string> tooltip_at(int x, int y);
   static int root_in_name(const std::string& path);  // "Pluck C3.wav": C3, as a MIDI note; -1 if none

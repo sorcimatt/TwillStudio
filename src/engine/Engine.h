@@ -105,6 +105,14 @@ class Engine {
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity);
+  // A keyboard's pitch wheel on a track, in semitones (0: centred), for every note sounding on it
+  // and every note to come, until set back. Live playback only; any thread.
+  void set_live_bend(int track, float semitones) {
+    if (track >= 0 && track < kMaxTracks) live_bend_[track].store(semitones, std::memory_order_relaxed);
+  }
+  float live_bend(int track) const {
+    return track >= 0 && track < kMaxTracks ? live_bend_[track].load(std::memory_order_relaxed) : 0.0f;
+  }
   // MIDI the engine wants sent (MIDI Out tracks), oldest first. UI thread.
   // MIDI out, stamped with the sample it belongs to (the engine's clock), oldest first. Each callback
   // also adds an anchor: the sample it started at and the time it ran (steady clock, microseconds),
@@ -278,6 +286,7 @@ class Engine {
   std::unique_ptr<std::atomic<int32_t>[]> voice_zones_;
   std::atomic<uint32_t> voices_stolen_{0};
   std::atomic<float> track_peak_[kMaxTracks] = {};
+  std::atomic<float> live_bend_[kMaxTracks] = {};  // set_live_bend()
   std::atomic<float> master_peak_{0};
   std::atomic<float> comp_gr_{0};
   std::atomic<float> load_avg_{0}, load_peak_{0}, load_max_{0};

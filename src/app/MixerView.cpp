@@ -60,6 +60,24 @@ ParamId MixerView::param_at(int strip, int row) const {
   }
 }
 
+MidiTarget MixerView::learn_target(std::string& name) const {
+  MidiTarget t;
+  const int strip = std::min(strip_, strips() - 1);
+  const ParamId id = param_at(strip, row_);
+  const ParamInfo* info = param_info(id);
+  if (!info) return t;
+  t.param = id;
+  if (is_master(strip)) {
+    t.kind = MidiTarget::Master;
+    name = std::string("Master ") + info->name;
+  } else {
+    t.kind = MidiTarget::Track;
+    t.track = strip;
+    name = app_.project().tracks[size_t(strip)].name + " " + info->name;
+  }
+  return t;
+}
+
 void MixerView::open_effects() {
   App& app = app_;
   std::vector<InspectorField> fields;
@@ -73,6 +91,7 @@ void MixerView::open_effects() {
                                                                        : span * (coarse ? 0.1f : 0.02f);
                         app.history().set_project_param(id, app.project().mix.get(id) + step * delta);
                       }});
+    fields.back().param = id;  // a controller's knob can learn it (Select + Y)
   }
   app.add_output_boost_field(fields);  // the device's, not the song's: beside the limiter it drives
   app.open_inspector("Effects", std::move(fields));
@@ -390,6 +409,10 @@ void MixerView::draw(Canvas& c) {
     char b[16];
     std::snprintf(b, sizeof b, "%.0f", lvl * (master ? 150 : 100));
     c.text(value_f, sr.x + (sr.w - value_f.measure(b)) / 2, ly + lh + int(app_.u(15)), b, th.text);
+    // A controller's knob or fader moves it: a small dot (the level's top right, a slider's end).
+    const int dot = std::max(3, int(app_.u(5)));
+    if (app_.has_knob(master ? -1 : s, param_at(s, kLevel)))
+      c.fill_rounded(Rect{sr.right() - pad - dot, ly, dot, dot}, dot / 2.0f, th.text_secondary);
 
     // Small rows: sliders (a groove, a fill in the track's colour, a thin thumb), then M and S.
     for (int row = kPan; row < kNumRows; ++row) {
@@ -427,6 +450,7 @@ void MixerView::draw(Canvas& c) {
       }
       const int tw = std::max(2, int(app_.u(2)));
       c.fill(Rect{x - tw / 2, bar.y + bar.h / 2 - int(app_.u(4.5f)), tw, int(app_.u(9))}, th.text_secondary);
+      if (app_.has_knob(master ? -1 : s, id)) c.fill_rounded(Rect{cell.right() - dot, cell.y, dot, dot}, dot / 2.0f, th.text_secondary);
     }
     if (master) {
       const float fits = sr.w - 2 * pad;

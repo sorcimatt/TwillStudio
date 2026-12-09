@@ -590,6 +590,49 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
 - Not read: SF3 (compressed) files and ROM samples, each refused with a reason; 24-bit `sm24`
   data (the 16-bit part plays).
 
+#### MIDI controllers: knobs, faders, buttons, pedal, wheels (this fork, 2026-12-09)
+
+A keyboard's knobs and faders move settings, its buttons run the transport, and its pedal and
+wheels do what a keyboard's do. It works with any class-compliant controller; the ready-made
+layout was made for the M-Audio Oxygen Pro Mini in its Preset mode (in DAW mode its controls go out
+on a third USB port, which the handheld's raw MIDI reading doesn't open).
+
+- **The map** (`model/MidiMap.h`) is the app's, not a song's: `midimap.txt` in the data folder,
+  one control a line (`cc 21 ch 1 = sound 1`). Songs are unchanged, so the official app reads them
+  as before. Syncthing carries the file between PC and handheld; only settings.txt is per device.
+  The app reads it again when it changes on disk (checked every 3 s) and before each change it
+  makes, so a layout learned on the other device is taken up, not written over.
+- **Marks:** a setting a knob moves has a small dot: beside its name in the sound view, at the end
+  of its slider (or the top of the level) in the mixer.
+- **Targets:** a setting of the current track (`current 41`), one of the current sound's four main
+  settings (`sound 1`-`sound 4`: Harmonics or a DX7 bank's patch, Timbre, Morph, cutoff on the
+  synth; start, cutoff, resonance, release on a sample; cutoff, resonance, drive, release on a kit;
+  attack, cutoff, resonance, release on a multisample or SoundFont), a setting of one track
+  (`track 3 100`), the mix (`master 304`), or an action (play, stop, record, loop, rewind,
+  forward, previous track, next track).
+- **Pickup:** a knob or fader takes over a setting only once it reaches or passes its value, and
+  lets go when the setting changes some other way (by hand, an undo, another track), so the sound
+  never jumps. A turn is one undo step (consecutive changes to a setting merge).
+- **Learn:** Select + Y on a setting in the sound view, the mixer or the effects panel, then move a
+  knob; Select + Y again forgets its knob. Learn takes CCs only, so keys go on playing.
+- **Set up a controller** (main menu, MIDI): twenty steps, each learned as the control moves or
+  skipped: knobs 1-4 on the sound settings, faders 1-4 on track levels 1-4, Play, Stop, Record,
+  Loop, rewind, forward, Bank < and > on the previous and next track, and the faders' second bank
+  on tracks 5-8. A control already learned in the setup, a button's release, the pedal and the mod
+  wheel are never taken for the next step; nor is a note on the channel the keys play on (a key
+  touched by mistake), only a pad's or a button's.
+- **Pedal, wheels:** the sustain pedal (CC 64) holds keys let go of until it comes up; the pitch
+  wheel bends the current track two semitones either way (Engine::set_live_bend, live playback
+  only) and moves with it to another track; the mod wheel starts out mapped to the current track's
+  cutoff. Moving a cutoff whose filter is off turns the filter on, a low-pass. While the pedal is
+  down the top bar says PEDAL; all notes off (CC 120 or 123, a keyboard's panic) and opening
+  another song put it up and centre the wheel, so a pedal that never sends its release can't hold
+  notes for ever. Notes the pedal held are let go 24 a frame (the engine takes 64 commands a block).
+- **MIDI Out tracks:** the pedal, the pitch wheel, the current-track knobs and any CC nothing has
+  learned go on to the track's synth, on its channel.
+- **Buttons** act on their press: a CC at 64 or more, or a note on (its note isn't played). MIDI
+  Machine Control (SysEx) and Mackie/HUI aren't read.
+
 #### MIDI Out
 
 - Sends the track's notes, velocities and two assignable CC lanes to a MIDI channel, for sequencing

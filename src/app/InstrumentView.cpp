@@ -71,6 +71,12 @@ int note_in_name(const std::string& path) {
 
 }  // namespace
 
+ParamId InstrumentView::selected_param() {
+  if (browsing() || recorder_open_) return kParamNone;
+  const std::vector<Row> r = rows();
+  return sel_ >= 0 && sel_ < int(r.size()) ? r[size_t(sel_)].param : kParamNone;
+}
+
 InstrumentView::Row InstrumentView::param_row(ParamId id, const char* label) {
   App& app = app_;
   const int track = app.track();
@@ -1156,7 +1162,12 @@ void InstrumentView::draw(Canvas& c) {
     const int base = f.baseline_in(y, row_h - (row.fraction ? int(app_.u(3)) : 0));
     const std::string label = caps(row.label);
     const Color label_col = sel ? th.chip_active_text : row.dim ? th.divider : th.text_secondary;
-    const float label_end = c.text(f, rr.x + app_.u(8), base, label.c_str(), label_col, sp);
+    float label_end = c.text(f, rr.x + app_.u(8), base, label.c_str(), label_col, sp);
+    if (row.param != kParamNone && app_.has_knob(app_.track(), row.param)) {  // a controller's knob moves it
+      const int d = std::max(3, int(app_.u(5)));
+      c.fill_rounded(Rect{int(label_end + app_.u(5)), base - f.cap_height() / 2 - d / 2, d, d}, d / 2.0f, label_col);
+      label_end += app_.u(5) + d;
+    }
     std::string v = fit_text(fb, row.value ? row.value() : "", rr.right() - app_.u(8) - (label_end + app_.u(10)));
     c.text(fb, rr.right() - app_.u(8) - fb.measure(v.c_str()), base, v.c_str(),
            sel ? th.chip_active_text : row.dim ? th.text_secondary : th.text);

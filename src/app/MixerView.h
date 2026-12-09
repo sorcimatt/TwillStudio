@@ -32,6 +32,9 @@ class MixerView {
   std::vector<std::string> tooltip_at(int x, int y) const;
   int strip() const { return strip_; }
   int row() const { return row_; }
+  // What the cell under the cursor is, for a controller's knob to learn (Select + Y): a track's
+  // level, pan or send, or the master's; none on mute, solo and empty cells. `name` says it.
+  MidiTarget learn_target(std::string& name) const;
   static constexpr int kLevelRow = 0, kPanRow = 1, kMuteRow = 5, kSoloRow = 6;
 
  private:
