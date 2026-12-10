@@ -22,6 +22,7 @@ const ActionName kActions[] = {
     {MidiAction::Forward, "forward", "Forward"},
     {MidiAction::PrevTrack, "previous track", "Previous track"},
     {MidiAction::NextTrack, "next track", "Next track"},
+    {MidiAction::Ignore, "ignore", "Nothing"},
 };
 
 const char* const kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
@@ -120,6 +121,8 @@ std::string target_comment(const MidiTarget& t) {
     case MidiTarget::Slot: return "the current track's sound setting " + std::to_string(t.slot + 1);
     case MidiTarget::Track: return "track " + std::to_string(t.track + 1) + "'s " + name;
     case MidiTarget::Master: return name;
+    case MidiTarget::Action:
+      return t.action == MidiAction::Ignore ? "a knob's twin, from another port: does nothing" : "";
     default: return "";
   }
 }
@@ -201,7 +204,7 @@ std::string MidiMap::text() const {
       "# Main menu > Set up a controller. One control a line: what sends it = what it does.\n"
       "#   cc <number> [ch <1-16>] or note <number> [ch <1-16>]   (no ch: any channel)\n"
       "#   current <setting> | sound <1-4> | track <n> <setting> | master <setting> |\n"
-      "#   play | stop | record | loop | rewind | forward | previous track | next track\n";
+      "#   play | stop | record | loop | rewind | forward | previous track | next track | ignore\n";
   for (const MidiMapping& m : list) {
     std::string line = (m.source.kind == MidiSource::Cc ? "cc " : "note ") + std::to_string(m.source.number);
     if (m.source.channel >= 0) line += " ch " + std::to_string(m.source.channel + 1);
@@ -230,7 +233,8 @@ void MidiMap::set(const MidiMapping& m) {
     // The same control: the same kind and number, on a channel either would hear.
     const bool same_control = s.kind == m.source.kind && s.number == m.source.number &&
                               (s.channel < 0 || m.source.channel < 0 || s.channel == m.source.channel);
-    if (same_control || list[i].target == m.target) list.erase(list.begin() + long(i));
+    const bool ignored = m.target.kind == MidiTarget::Action && m.target.action == MidiAction::Ignore;
+    if (same_control || (list[i].target == m.target && !ignored)) list.erase(list.begin() + long(i));
     else ++i;
   }
   list.push_back(m);

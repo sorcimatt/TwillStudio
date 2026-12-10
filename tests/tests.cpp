@@ -5253,6 +5253,147 @@ void test_midi_controller_setup() {
   CHECK(ui.app.project().tracks[1].level == 1.0f);
 }
 
+// An M-Audio Oxygen Pro Mini in Preset mode, as recorded on a PC (2026-12-10): each knob and fader
+// comes on two ports at once (knobs CC 120-123 on its own port, 22-25 on its DAW port; faders 33-36
+// and 12-15), the transport buttons only on the DAW port, the bank buttons send 127 when pressed
+// and again when let go, and Shift + Stop sends CC 121 and 123 at 0 on every channel.
+void test_midi_twin_ports() {
+  using namespace twill;
+  UiDriver ui;
+  ui.audio = true;
+  auto& midi = ui.platform.fake_midi.in;
+  auto msg = [](uint8_t status, int cc, int v, int port) {
+    MidiMessage m{status, uint8_t(cc), uint8_t(v)};
+    m.source = 7;
+    m.port = uint8_t(port);
+    return m;
+  };
+  // A knob or fader moved one step: the DAW port's message first, then its own port's (as seen).
+  auto twins = [&](int daw_cc, int own_cc, int v) {
+    midi.push_back(msg(0xB0, daw_cc, v, 2));
+    midi.push_back(msg(0xB0, own_cc, v, 0));
+    ui.step(0);
+  };
+  auto press = [&](int cc, int port, bool release_sends_127) {
+    midi.push_back(msg(0xB0, cc, 127, port));
+    ui.step(0);
+    midi.push_back(msg(0xB0, cc, release_sends_127 ? 127 : 0, port));
+    ui.step(0);
+  };
+  CHECK(midi_device_port("Oxygen Pro Mini") == 0 && midi_device_port("MIDIIN3 (Oxygen Pro Mini)") == 2);
+  ui.tap(kMenu);
+  CHECK(ui.go_to_row(App::kSetupTitle));
+  ui.tap(kA);
+  for (int k = 0; k < 4; ++k)
+    for (int v = 1; v < 6; ++v) twins(22 + k, 120 + k, v);
+  CHECK(ui.app.controller_setup_step() == 4);
+  CHECK(ui.app.last_midi_text() == "CC 123 ch 1: 5");
+  for (int k = 0; k < 4; ++k)
+    for (int v = 30; v < 35; ++v) twins(12 + k, 33 + k, v);
+  CHECK(ui.app.controller_setup_step() == 8);
+  for (int cc : {118, 117, 119, 114, 115, 116}) press(cc, 2, false);  // play stop record loop << >>
+  CHECK(ui.app.controller_setup_step() == 14);
+  CHECK(ui.app.last_midi_text() == "CC 116 ch 1 (port 3): 0");
+  press(110, 0, true);
+  press(111, 0, true);
+  CHECK(ui.app.controller_setup_step() == 16);
+  CHECK(ui.go_to_row("Skip this one"));
+  ui.tap(kA, 0, 4);
+  CHECK(ui.app.controller_setup_step() == 20);
+  ui.tap(kB);
+  ui.step(0);
+  const MidiMap& map = ui.app.midi_map();
+  auto target_of = [&](int cc) { return map.find(MidiMessage{0xB0, uint8_t(cc), 0}); };
+  // Knobs: the DAW port's numbers, as 120-123 are "all notes off" and the like; faders: their own port's.
+  for (int k = 0; k < 4; ++k) {
+    CHECK(target_of(22 + k) && target_of(22 + k)->target.kind == MidiTarget::Slot && target_of(22 + k)->target.slot == k);
+    CHECK(target_of(120 + k) && target_of(120 + k)->target.action == MidiAction::Ignore);
+    CHECK(target_of(33 + k) && target_of(33 + k)->target.kind == MidiTarget::Track && target_of(33 + k)->target.track == k);
+    CHECK(target_of(12 + k) && target_of(12 + k)->target.action == MidiAction::Ignore);
+  }
+  CHECK(target_of(118)->target.action == MidiAction::Play && target_of(111)->target.action == MidiAction::NextTrack);
+  CHECK(map.list.size() == 1 + 8 + 8 + 8);  // the mod wheel, 8 kept, their 8 twins, 8 buttons
+  // The file says so, and reads back the same.
+  const std::string text = map.text();
+  CHECK(text.find("cc 120 ch 1 = ignore") != std::string::npos);
+  CHECK(MidiMap::parse(text) == map);
+  const MidiMap pc_map = map;
+  // Bank >: one track on, though it sends 127 twice.
+  ui.app.set_track(0);
+  press(111, 0, true);
+  CHECK(ui.app.track() == 1);
+  press(111, 0, true);
+  CHECK(ui.app.track() == 2);
+  press(110, 0, true);
+  CHECK(ui.app.track() == 1);
+  // Fader 1 sets track 1's level, through either port's message.
+  twins(12, 33, 0);
+  twins(12, 33, 127);
+  CHECK(ui.app.project().tracks[0].level == 1.0f);
+  // Knob 4 down to 0 sends "CC 123 at 0" too: not a panic. Shift + Stop is.
+  midi.push_back(msg(0xB0, 64, 127, 0));
+  ui.step(0);
+  CHECK(ui.app.sustain_down());
+  twins(25, 123, 0);
+  twins(24, 122, 0);
+  CHECK(ui.app.sustain_down());
+  for (int ch = 0; ch < 16; ++ch) {
+    midi.push_back(msg(uint8_t(0xB0 | ch), 121, 0, 0));
+    midi.push_back(msg(uint8_t(0xB0 | ch), 123, 0, 0));
+  }
+  ui.step(0);
+  CHECK(!ui.app.sustain_down());
+  // Play, on the DAW port.
+  press(118, 2, false);
+  ui.step(0);
+  CHECK(ui.app.engine().playing());
+  press(117, 2, false);
+  ui.step(0);
+  // The setup again with each pair the other way round (its own port first, as a handheld may
+  // read them): the same map.
+  auto twins_own_first = [&](int daw_cc, int own_cc, int v) {
+    midi.push_back(msg(0xB0, own_cc, v, 0));
+    midi.push_back(msg(0xB0, daw_cc, v, 2));
+    ui.step(0);
+  };
+  ui.tap(kMenu);
+  CHECK(ui.go_to_row(App::kSetupTitle));
+  ui.tap(kA);
+  CHECK(ui.app.controller_setup_step() == 0);
+  for (int k = 0; k < 4; ++k)
+    for (int v = 1; v < 6; ++v) twins_own_first(22 + k, 120 + k, v);
+  for (int k = 0; k < 4; ++k)
+    for (int v = 30; v < 35; ++v) twins_own_first(12 + k, 33 + k, v);
+  CHECK(ui.app.controller_setup_step() == 8);
+  for (int cc : {118, 117, 119, 114, 115, 116}) press(cc, 2, false);
+  press(110, 0, true);
+  press(111, 0, true);
+  CHECK(ui.go_to_row("Skip this one"));
+  ui.tap(kA, 0, 4);
+  CHECK(ui.app.controller_setup_step() == 20);
+  ui.tap(kB);
+  ui.step(0);
+  const MidiMap& again = ui.app.midi_map();
+  CHECK(again.list.size() == pc_map.list.size());
+  for (const MidiMapping& m : pc_map.list) {
+    const MidiMapping* same = nullptr;
+    for (const MidiMapping& a : again.list)
+      if (a.source == m.source) same = &a;
+    CHECK(same && same->target == m.target);
+  }
+  // Select + Y in the mixer on the Kick's level, then knob 1 (its own port first): the DAW port's
+  // number kept, the other ignored.
+  ui.app.show(App::View::Mixer);
+  ui.step(0);
+  ui.tap(kY, kSelect);
+  CHECK(ui.app.learning_midi());
+  twins_own_first(22, 120, 64);
+  CHECK(!ui.app.learning_midi());
+  CHECK(target_of(22) && target_of(22)->target.kind == MidiTarget::Track && target_of(22)->target.track == 0 &&
+        target_of(22)->target.param == kParamLevel);
+  CHECK(target_of(120) && target_of(120)->target.action == MidiAction::Ignore);
+}
+
 void test_midi_pedal_wheels() {
   using namespace twill;
   UiDriver ui;
@@ -8442,6 +8583,7 @@ int main(int argc, char** argv) {
       {"midi_pickup", test_midi_pickup},
       {"midi_learn", test_midi_learn},
       {"midi_controller_setup", test_midi_controller_setup},
+      {"midi_twin_ports", test_midi_twin_ports},
       {"midi_pedal_wheels", test_midi_pedal_wheels},
       {"ui_undo_delete_select_first", test_ui_undo_delete_select_first},
       {"ui_arrangement_steps_over_clips", test_ui_arrangement_steps_over_clips},

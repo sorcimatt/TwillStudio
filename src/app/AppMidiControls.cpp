@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "app/App.h"
 #include "app/InstrumentView.h"
@@ -69,7 +70,8 @@ void App::set_midi_mapping(const MidiMapping& m) {
 std::string App::last_midi_text() const {
   if (!have_last_in_) return "nothing yet";
   const MidiMessage& m = last_in_;
-  const std::string ch = " ch " + std::to_string(m.channel() + 1);
+  const std::string ch = " ch " + std::to_string(m.channel() + 1) +
+                         (m.port > 0 ? " (port " + std::to_string(m.port + 1) + ")" : "");
   if (m.type() == 0xB0) return "CC " + std::to_string(m.data1) + ch + ": " + std::to_string(m.data2);
   if (m.type() == 0xE0) {
     const int v = m.data1 | (m.data2 << 7);
@@ -155,6 +157,63 @@ bool App::learn_feed(const MidiMessage& m) {
   const int i = midi_map_.index_of(m);
   if (i >= 0) pickups_[size_t(i)].last_in = m.data2;
   message(mp.source.label() + " now moves " + learn_name_, 3);
+  watch_twin(m);
+  return true;
+}
+
+// --- A knob sent twice --------------------------------------------------------------------------
+// Some keyboards send each knob and fader on two of their ports at once, with different numbers
+// (the Oxygen Pro: CC 120-123 on its own port, 22-25 on its DAW port). Just learned, a control's
+// twin follows at once from another port with the same value: one of the two is kept and the other
+// ignored, written so in midimap.txt. Kept: one that isn't a reserved number (120-127: "all notes
+// off" and the like), else the first port's (the one a handheld reads for certain).
+
+bool App::ignored(const MidiMessage& m) const {
+  const MidiMapping* mp = midi_map_.find(m);
+  return mp && mp->target.kind == MidiTarget::Action && mp->target.action == MidiAction::Ignore;
+}
+
+void App::watch_twin(const MidiMessage& m) {
+  twin_of_ = m;
+  twin_us_ = int64_t(p_.micros());
+  twin_watch_ = true;
+}
+
+bool App::take_twin(const MidiMessage& m) {
+  if (!twin_watch_) return false;
+  const MidiMessage& was = twin_of_;
+  // At once: within a few milliseconds by the times they came (when the platform stamps them),
+  // and in any case within a frame or so.
+  const bool stamped = m.time_us != 0 && was.time_us != 0;
+  if (int64_t(p_.micros()) - twin_us_ > 100000 || (stamped && std::llabs(m.time_us - was.time_us) > 10000)) {
+    twin_watch_ = false;
+    return false;
+  }
+  if (!is_cc(m) || m.data1 == 64 || m.data1 == 1 || m.source != was.source || m.port == was.port ||
+      m.data2 != was.data2 || (m.data1 == was.data1 && m.channel() == was.channel()))
+    return false;
+  twin_watch_ = false;
+  const MidiMapping* learned = midi_map_.find(was);
+  if (!learned) return false;
+  const MidiSource first{MidiSource::Cc, was.channel(), was.data1}, twin{MidiSource::Cc, m.channel(), m.data1};
+  const bool first_reserved = was.data1 >= 120, twin_reserved = m.data1 >= 120;
+  const bool keep_twin = first_reserved != twin_reserved ? first_reserved : m.port < was.port;
+  MidiTarget nothing;
+  nothing.kind = MidiTarget::Action;
+  nothing.action = MidiAction::Ignore;
+  if (keep_twin) {
+    const MidiTarget target = learned->target;
+    set_midi_mapping(MidiMapping{twin, target});
+    set_midi_mapping(MidiMapping{first, nothing});
+    for (MidiSource& s : setup_got_)
+      if (s == first) s = twin;
+    setup_twins_.push_back(first);
+    const int i = midi_map_.index_of(m);
+    if (i >= 0 && target.is_value()) pickups_[size_t(i)].last_in = m.data2;
+  } else {
+    set_midi_mapping(MidiMapping{twin, nothing});
+    setup_twins_.push_back(twin);
+  }
   return true;
 }
 
@@ -208,6 +267,7 @@ std::vector<App::SetupStep> App::controller_setup_steps() {
 void App::open_controller_setup() {
   setup_steps_ = controller_setup_steps();
   setup_got_.assign(setup_steps_.size(), MidiSource{MidiSource::Cc, -1, -1});
+  setup_twins_.clear();
   setup_step_ = 0;
   learn_ = MidiTarget{};
   setup_panel();
@@ -268,6 +328,10 @@ bool App::setup_feed(const MidiMessage& m) {
     message("That's a key (channel " + std::to_string(keys_channel_ + 1) + "): press the button, or Skip", 3);
     return true;
   }
+  // A twin ignored in this setup, still turning. (One ignored before can be learned again: on a
+  // handheld that doesn't hear the other port, it's the only one there.)
+  for (const MidiSource& s : setup_twins_)
+    if (s.matches(m)) return true;
   const MidiSource src{cc ? MidiSource::Cc : MidiSource::Note, m.channel(), m.data1};
   for (size_t i = 0; i < setup_got_.size(); ++i)  // one learned already: still turning, or let go
     if (int(i) != setup_step_ && setup_got_[i] == src) return true;
@@ -275,6 +339,7 @@ bool App::setup_feed(const MidiMessage& m) {
   set_midi_mapping(MidiMapping{src, st.target});
   const int i = midi_map_.index_of(m);
   if (i >= 0 && !st.button) pickups_[size_t(i)].last_in = m.data2;
+  if (!st.button) watch_twin(m);  // buttons: none seen sent twice, and the next button mustn't be taken for one
   setup_next();
   return true;
 }
@@ -287,9 +352,27 @@ bool App::midi_control(const MidiMessage& m) {
   if (pickups_.size() != midi_map_.list.size()) pickups_.assign(midi_map_.list.size(), Pickup{});
   const MidiMapping& mp = midi_map_.list[size_t(i)];
   if (mp.target.kind == MidiTarget::Action) {
+    if (mp.target.action == MidiAction::Ignore) return true;  // a knob's twin: dropped
     // A button: on its press (a CC at 64 or more, a note on); its release does nothing.
-    const bool press = mp.source.kind == MidiSource::Cc ? m.data2 >= 64 : m.is_note_on();
-    if (press) midi_action(mp.target.action);
+    if (mp.source.kind == MidiSource::Note) {
+      if (m.is_note_on()) midi_action(mp.target.action);
+      return true;
+    }
+    Pickup& b = pickups_[size_t(i)];
+    if (m.data2 < 64) {
+      b.down = false;
+      return true;
+    }
+    // Some buttons send 127 when let go too (the Oxygen Pro's bank buttons): a second 127 soon
+    // after, with no 0 between, is the button let go, not pressed again.
+    const int64_t now = int64_t(p_.micros());
+    if (b.down && now - b.down_us < 1500000) {
+      b.down = false;
+      return true;
+    }
+    b.down = true;
+    b.down_us = now;
+    midi_action(mp.target.action);
     return true;
   }
   if (!is_cc(m)) return true;  // a note learned for a setting (by hand in the file): taken, not played
@@ -413,6 +496,7 @@ void App::midi_action(MidiAction a) {
       break;
     }
     case MidiAction::None:
+    case MidiAction::Ignore:
       break;
   }
 }

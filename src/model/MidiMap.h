@@ -12,6 +12,7 @@
 //   a setting of the whole mix        "master 304"   the reverb size
 //   an action                         "play", "stop", "record", "loop", "rewind", "forward",
 //                                     "previous track", "next track"
+//   nothing (a knob's twin)          "ignore"
 //
 // The file, one control a line ('#' starts a comment):
 //   cc 21 ch 1 = sound 1
@@ -32,7 +33,9 @@ namespace twill {
 
 constexpr const char* kMidiMapFile = "midimap.txt";
 
-enum class MidiAction : uint8_t { None, Play, Stop, Record, Loop, Rewind, Forward, PrevTrack, NextTrack };
+// Ignore: a control's twin, the same knob sent again on another of the keyboard's ports with
+// another number (the Oxygen Pro), taken and dropped so it does nothing ("all notes off" among them).
+enum class MidiAction : uint8_t { None, Play, Stop, Record, Loop, Rewind, Forward, PrevTrack, NextTrack, Ignore };
 const char* midi_action_name(MidiAction a);  // "play", "previous track"; as the file has them
 std::string midi_action_label(MidiAction a);  // "Play", "Previous track"; as the app shows them
 
@@ -83,7 +86,7 @@ class MidiMap {
   const MidiMapping* find(const MidiMessage& m) const;
   int index_of(const MidiMessage& m) const;  // -1 if none
   // Adds a mapping, dropping any other from the same control or to the same target (one knob does
-  // one thing, and one thing has one knob).
+  // one thing, and one thing has one knob); any number of controls can be ignored.
   void set(const MidiMapping& m);
   bool forget(const MidiTarget& t);  // false if nothing had it
   const MidiMapping* for_target(const MidiTarget& t) const;
@@ -102,6 +105,9 @@ struct Pickup {
   bool held = false;     // it has the setting now
   float written = -1;    // the setting's value (0-1) as it last set it
   int track = -1;        // the track it was on (current-track targets)
+  // A button: pressed now, and since when (some send 127 when let go too: that isn't a press).
+  bool down = false;
+  int64_t down_us = 0;
   // A value from the control. True if it sets the setting now; `current` is the setting's value.
   // `tolerance`: how near counts as reaching it (an integer setting's half step, at least).
   bool take(int value, float current, int on_track, float tolerance);

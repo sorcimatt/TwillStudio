@@ -1,5 +1,6 @@
 #include "platform/Midi.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace twill {
@@ -48,6 +49,13 @@ std::string midi_device_base_name(const std::string& name) {
     return name.substr(i + 2, name.size() - i - 3);
   }
   return name;
+}
+
+int midi_device_port(const std::string& name) {
+  if (midi_device_base_name(name) == name) return 0;
+  const size_t digits = name.compare(0, 6, "MIDIIN") == 0 ? 6 : 7;  // MIDIIN or MIDIOUT
+  const int n = std::atoi(name.c_str() + digits);
+  return n >= 1 && n <= 16 ? n - 1 : 0;
 }
 
 void MidiParser::feed(const uint8_t* bytes, size_t n, std::vector<MidiMessage>& out) {

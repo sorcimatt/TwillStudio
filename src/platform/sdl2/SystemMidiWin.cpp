@@ -119,6 +119,7 @@ class WinMidi : public MidiPort {
     HMIDIIN handle = nullptr;
     std::string name;
     int32_t id = -1;
+    uint8_t port = 0;  // which of the device's ports
   };
   struct Output {
     HMIDIOUT handle = nullptr;
@@ -135,6 +136,7 @@ class WinMidi : public MidiPort {
       in->owner = this;
       in->name = in_names_[i];
       in->id = id_for(in->name);
+      in->port = uint8_t(midi_device_port(in->name));
       if (midiInOpen(&in->handle, i, DWORD_PTR(&WinMidi::on_input), DWORD_PTR(in.get()), CALLBACK_FUNCTION) !=
           MMSYSERR_NOERROR)
         continue;  // gone, or open in another program
@@ -181,6 +183,7 @@ class WinMidi : public MidiPort {
     MidiMessage m;
     if (!unpack_short_midi(uint32_t(param1), m)) return;
     m.source = in->id;
+    m.port = in->port;
     m.time_us = now_us();
     WinMidi* self = in->owner;
     std::lock_guard<std::mutex> lock(self->pending_mutex_);

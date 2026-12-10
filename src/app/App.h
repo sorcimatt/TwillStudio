@@ -477,6 +477,9 @@ class App {
   void save_midi_map();
   void set_midi_mapping(const MidiMapping& m);  // into the map, saved
   bool learn_feed(const MidiMessage& m);  // true: taken by Learn
+  bool ignored(const MidiMessage& m) const;  // a knob's twin, learned as nothing
+  void watch_twin(const MidiMessage& m);
+  bool take_twin(const MidiMessage& m);    // true: the twin of the control just learned
   bool setup_feed(const MidiMessage& m);  // true: taken by the setup
   void setup_next();                      // the step after this one (or done)
   void setup_panel();                     // its rows, as the steps stand
@@ -495,9 +498,14 @@ class App {
   std::string learn_name_;
   uint64_t learn_until_us_ = 0;
   std::vector<SetupStep> setup_steps_;
+  std::vector<MidiSource> setup_twins_;  // twins ignored in this setup (take_twin())
   std::vector<MidiSource> setup_got_;  // per step: what it learned (number -1: skipped / not yet)
   int setup_step_ = -1;
   MidiMessage last_in_;
+  // The control just learned, watched a moment for its twin from another port (take_twin()).
+  MidiMessage twin_of_;
+  int64_t twin_us_ = 0;
+  bool twin_watch_ = false;
   bool have_last_in_ = false;
   bool sustain_ = false;
   std::vector<int8_t> pedal_held_ = std::vector<int8_t>(128, -1);  // the track a note let go of while the pedal is down sounds on; -1

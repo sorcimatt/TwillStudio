@@ -594,8 +594,22 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
 
 A keyboard's knobs and faders move settings, its buttons run the transport, and its pedal and
 wheels do what a keyboard's do. It works with any class-compliant controller; the ready-made
-layout was made for the M-Audio Oxygen Pro Mini in its Preset mode (in DAW mode its controls go out
-on a third USB port, which the handheld's raw MIDI reading doesn't open).
+layout was made for the M-Audio Oxygen Pro Mini in its Preset mode.
+
+- **Ports (2026-12-10):** every port of a device is read, on Windows (MIDIIN2, MIDIIN3...) and on
+  Linux (each subdevice of /dev/snd/midiC*D*: the first opened read and write, the others read
+  only, each open taking the next free one; the log says how many). The Oxygen Pro Mini, recorded
+  on a PC in Preset mode, sends each knob on two ports at once: CC 120-123 on its own port and
+  22-25 on the DAW port (port 3); faders 33-36 and 12-15; transport only on port 3 (Play 118, Stop
+  117, Record 119, Loop 114, << 115, >> 116, pressed 127 and let go 0); Bank < and > CC 110 and 111
+  on its own port, 127 when pressed and 127 again when let go; Shift + Stop CC 121 and 123 at 0 on
+  all 16 channels. **Twins:** a control just learned whose twin follows at once (another port, the
+  same value, within 10 ms by the stamps and 100 ms by the frame) keeps one number and writes the
+  other as `ignore`: kept is one that isn't 120-127 (channel mode messages: all notes off...), else
+  the lower port's. Both arrival orders give the same map. A twin ignored before can be learned
+  again by the setup (a handheld that reads only one port has only that one).
+  **Buttons:** a second 127 within 1.5 s with no release between is the release, not a press.
+  **Panic:** CC 120 or 123 only at 0 counts as all notes off, so a knob on those numbers isn't one.
 
 - **The map** (`model/MidiMap.h`) is the app's, not a song's: `midimap.txt` in the data folder,
   one control a line (`cc 21 ch 1 = sound 1`). Songs are unchanged, so the official app reads them

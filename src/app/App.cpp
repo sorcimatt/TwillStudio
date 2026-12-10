@@ -1271,7 +1271,14 @@ void App::add_midi_fields(std::vector<InspectorField>& fields) {
   fields.push_back({"MIDI devices", [this] { return p_.midi() ? p_.midi()->describe() : std::string("none"); }, nullptr});
   // A controller's knobs, faders and buttons (AppMidiControls.cpp): the app's, not the song's.
   fields.push_back({kSetupTitle, [] { return std::string(); }, nullptr, [this] { open_controller_setup(); }});
-  fields.push_back({"Controls learned", [this] { return std::to_string(midi_map_.list.size()); }, nullptr});
+  fields.push_back({"Controls learned",
+                    [this] {
+                      int n = 0;  // a knob's ignored twin isn't one
+                      for (const MidiMapping& m : midi_map_.list)
+                        n += !(m.target.kind == MidiTarget::Action && m.target.action == MidiAction::Ignore);
+                      return std::to_string(n);
+                    },
+                    nullptr});
   fields.push_back({"Forget learned controls", [] { return std::string(); }, nullptr, [this] {
                       if (!confirm_twice("forget controls", "Press A again to forget every learned control")) return;
                       refresh_midi_map();
@@ -1521,6 +1528,7 @@ void App::handle_midi() {
       last_in_ = m;
       have_last_in_ = true;
     }
+    if (take_twin(m)) continue;
     if (setup_step_ >= 0 && setup_feed(m)) continue;
     if (learning_midi() && learn_feed(m)) continue;
     if (m.type() == 0xE0 || (m.type() == 0xB0 && m.data1 == 64)) {
@@ -1528,7 +1536,7 @@ void App::handle_midi() {
       continue;
     }
     if (midi_control(m)) continue;
-    if (m.type() == 0xB0 && (m.data1 == 120 || m.data1 == 123)) {  // all sound / all notes off
+    if (m.type() == 0xB0 && (m.data1 == 120 || m.data1 == 123) && m.data2 == 0) {  // all sound / notes off
       reset_live_midi();
       if (to_midi_out) port->send_except(MidiMessage{uint8_t(0xB0 | (cur->midi_channel & 15)), m.data1, m.data2}, m.source);
       continue;

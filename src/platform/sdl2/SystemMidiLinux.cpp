@@ -56,8 +56,10 @@ class RawMidi : public MidiPort {
 
   std::string describe() const override {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (devices_.empty()) return "no devices";
-    return std::to_string(devices_.size()) + (devices_.size() == 1 ? " device" : " devices");
+    size_t n = 0;
+    for (const Device& d : devices_) n += d.port == 0;
+    if (n == 0) return "no devices";
+    return std::to_string(n) + (n == 1 ? " device" : " devices");
   }
 
  private:
@@ -67,6 +69,7 @@ class RawMidi : public MidiPort {
     int fd;
     bool writable;
     MidiParser parser;
+    uint8_t port = 0;  // which of the device's ports (subdevices): 0 is read and written, others read
   };
 
   // The reader thread. Only it opens and closes devices (and the destructor, after it ends), so
@@ -100,6 +103,7 @@ class RawMidi : public MidiPort {
         while ((n = read(d.fd, buf, sizeof buf)) > 0) d.parser.feed(buf, size_t(n), got);
         for (MidiMessage& m : got) {
           m.source = d.id;
+          m.port = d.port;
           m.time_us = now;
         }
         pending_.insert(pending_.end(), got.begin(), got.end());
@@ -130,7 +134,21 @@ class RawMidi : public MidiPort {
         int fd = open(path, O_RDWR | O_NONBLOCK);
         bool writable = fd >= 0;
         if (fd < 0) fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd >= 0) devices_.push_back(Device{path, next_id_++, fd, writable, MidiParser()});
+        if (fd < 0) continue;
+        const int32_t id = next_id_++;
+        devices_.push_back(Device{path, id, fd, writable, MidiParser(), 0});
+        // A device's other ports: each open takes the next one not open yet, till there are none
+        // (EBUSY). Read only: what Twill sends goes to the first port. Some keyboards send their
+        // transport buttons on a second port only (the Oxygen Pro's DAW port).
+        for (uint8_t port = 1; port < 8; ++port) {
+          const int more = open(path, O_RDONLY | O_NONBLOCK);
+          if (more < 0) break;
+          devices_.push_back(Device{path, id, more, false, MidiParser(), port});
+        }
+        int ports = 0;
+        for (const Device& d : devices_) ports += d.id == id;
+        std::fprintf(stderr, "MIDI: %s opened, %d port%s\n", path, ports, ports == 1 ? "" : "s");
+        std::fflush(stderr);
       }
   }
 
