@@ -544,6 +544,21 @@ void Sdl2Platform::poll_input(InputState& out) {
           break;
         }
         if (e.type == SDL_KEYDOWN && !handheld_) take_shortcut(e.key);
+        // Enter on a computer: A in a list (set_enter_chooses), else Start. With Esc held it's
+        // Start, as Esc + Enter quits. Held, it stays the button it pressed.
+        if (!handheld_ && (sym == SDLK_RETURN || sym == SDLK_KP_ENTER)) {
+          if (e.type == SDL_KEYDOWN) {
+            if (!modified && !enter_button_) {
+              enter_button_ = enter_chooses_ && !(keys_ & kMenu) ? kA : kStart;
+              keys_ |= enter_button_;
+              keyboard_last_ = true;
+            }
+          } else {
+            keys_ &= ~enter_button_;
+            enter_button_ = 0;
+          }
+          break;
+        }
         for (const KeyBinding& k : kKeys)
           if (k.key == sym) {
             if (e.type == SDL_KEYDOWN && !modified) keys_ |= k.button, keyboard_last_ = true;

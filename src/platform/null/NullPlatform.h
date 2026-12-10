@@ -120,6 +120,8 @@ class NullPlatform : public Platform {
   std::string window_placement() const override { return is_computer ? placement : std::string(); }
   void restore_window(const std::string& p) override { restored = p; }
   void set_typing(bool on) override { typing = on; }
+  void set_enter_chooses(bool on) override { enter_chooses = on; }
+  bool enter_chooses = false;  // as the app last asked
   std::string text;     // typed: handed over at the next poll
   bool typing = false;  // as the app last asked
   std::vector<PointerEvent> pointer;  // handed over at the next poll

@@ -72,6 +72,7 @@ class Sdl2Platform : public Platform {
   bool keyboard_labels() const override { return !handheld_ && keyboard_last_; }
   bool computer() const override { return !handheld_; }
   void set_typing(bool on) override;
+  void set_enter_chooses(bool on) override { enter_chooses_ = on && !handheld_; }
   std::string window_placement() const override;
   void set_cursor(Cursor c) override;
   void restore_window(const std::string& placement) override;
@@ -203,6 +204,8 @@ class Sdl2Platform : public Platform {
   std::string text_;                   // typed since the last poll, while typing_
   bool typing_ = false;
   uint32_t typing_keys_ = 0;
+  bool enter_chooses_ = false;  // set_enter_chooses()
+  uint32_t enter_button_ = 0;   // the button Enter pressed (A in a list, else Start): let go on key up
   std::vector<std::string> dropped_;
   Cursor cursor_ = Cursor::Arrow;   // files dropped on the window since the last poll
   // The window's normal position and size (not maximised, minimised or full screen), as last seen.

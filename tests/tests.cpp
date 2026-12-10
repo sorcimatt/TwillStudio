@@ -3002,6 +3002,29 @@ void test_sfz_playing() {
   CHECK_MSG(heard.size() == 2, "%zu levels", heard.size());
 }
 
+// On a computer, Enter chooses in a list (as A) and is Start elsewhere: the app says when a list
+// is open.
+void test_ui_enter_chooses_in_lists() {
+  using namespace twill;
+  UiDriver ui;
+  ui.platform.is_computer = true;
+  ui.step(0);
+  CHECK(!ui.platform.enter_chooses);  // the song: Enter is Start
+  ui.tap(kLeft);
+  ui.tap(kX);  // the Kick's settings: a panel
+  CHECK(ui.app.inspector_open() && ui.platform.enter_chooses);
+  ui.tap(kB);
+  CHECK(!ui.app.inspector_open() && !ui.platform.enter_chooses);
+  ui.app.show(App::View::Instrument);
+  ui.step(0);
+  InstrumentView& iv = ui.app.instrument();
+  CHECK(!iv.browsing() && !ui.platform.enter_chooses);
+  ui.tap(kA);  // the first row, the sound: its picker
+  CHECK(iv.browsing() && ui.platform.enter_chooses);
+  ui.tap(kB);
+  CHECK(!iv.browsing() && !ui.platform.enter_chooses);
+}
+
 void test_ui_track_settings_engine_to_sampler() {
   UiDriver ui;
   ui.tap(twill::kLeft);  // Kick's header
@@ -8755,6 +8778,7 @@ int main(int argc, char** argv) {
       {"ui_sound_view_kit", test_ui_sound_view_kit},
       {"ui_unused_samples_freed", test_ui_unused_samples_freed},
       {"ui_browser_up_a_folder", test_ui_browser_up_a_folder},
+      {"ui_enter_chooses_in_lists", test_ui_enter_chooses_in_lists},
       {"ui_track_settings_engine_to_sampler", test_ui_track_settings_engine_to_sampler},
       {"ui_lane_velocity_and_automation", test_ui_lane_velocity_and_automation},
       {"ui_project_tempo", test_ui_project_tempo},

@@ -171,6 +171,9 @@ class Platform {
   // buttons; Enter is A (done), Esc is B (cancel), Delete is Y (the letter under the cursor), Tab
   // is X (a made-up or the next part name), Backspace is Command::EraseBack, the arrows stay arrows.
   virtual void set_typing(bool on) { (void)on; }
+  // A list open in the app (a sound picker, a file browser, a menu or panel): on a computer Enter
+  // chooses there, as A; elsewhere it's Start, as Space is. Never on a handheld.
+  virtual void set_enter_chooses(bool on) { (void)on; }
   // A computer's window: where it is now, for next time (see platform/WindowPlacement.h; "" where
   // there's no window to keep), and put back there when the app starts.
   virtual std::string window_placement() const { return ""; }

@@ -2327,6 +2327,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   erase_back_ = 0;
   // Typing a name on a computer: its letters are text, not buttons, while the editor is open.
   p_.set_typing(name_edit_ && app_has_buttons);
+  // A list open: on a computer, Enter chooses in it (as A), instead of being Start.
+  p_.set_enter_chooses(app_has_buttons && !name_edit_ &&
+                       (quit_menu_ || inspector_open() || (view_ == View::Instrument && instrument_->browsing())));
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
   pointer_.update(state.pointer, now, u(4));
