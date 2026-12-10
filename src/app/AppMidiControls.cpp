@@ -59,9 +59,10 @@ void App::save_midi_map() {
   else p_.log("midimap.txt not saved");
 }
 
-void App::set_midi_mapping(const MidiMapping& m) {
+void App::set_midi_mapping(const MidiMapping& m, bool also) {
   refresh_midi_map();  // the other device's learning, if it came meanwhile, is kept
-  midi_map_.set(m);
+  if (also) midi_map_.add(m);
+  else midi_map_.set(m);
   pickups_.assign(midi_map_.list.size(), Pickup{});
   save_midi_map();
   invalidate_all();
@@ -164,9 +165,11 @@ bool App::learn_feed(const MidiMessage& m) {
 // --- A knob sent twice --------------------------------------------------------------------------
 // Some keyboards send each knob and fader on two of their ports at once, with different numbers
 // (the Oxygen Pro: CC 120-123 on its own port, 22-25 on its DAW port). Just learned, a control's
-// twin follows at once from another port with the same value: one of the two is kept and the other
-// ignored, written so in midimap.txt. Kept: one that isn't a reserved number (120-127: "all notes
-// off" and the like), else the first port's (the one a handheld reads for certain).
+// twin follows at once from another port with a value it has just sent (one may come a message or
+// two behind the other): one of the two is kept and the other ignored, written so in midimap.txt.
+// Kept: one that isn't a reserved number (120-127: "all notes off" and the like), else the first
+// port's (the one a handheld reads for certain). The watch goes on while the control moves, and
+// ends with its twin, or a tenth of a second after it stops (logged: a twin missed shows there).
 
 bool App::ignored(const MidiMessage& m) const {
   const MidiMapping* mp = midi_map_.find(m);
@@ -175,22 +178,39 @@ bool App::ignored(const MidiMessage& m) const {
 
 void App::watch_twin(const MidiMessage& m) {
   twin_of_ = m;
-  twin_us_ = int64_t(p_.micros());
+  twin_us_ = twin_start_us_ = int64_t(p_.micros());
+  twin_values_.assign(128, false);
+  twin_values_[m.data2 & 127] = true;
   twin_watch_ = true;
 }
 
 bool App::take_twin(const MidiMessage& m) {
   if (!twin_watch_) return false;
   const MidiMessage& was = twin_of_;
-  // At once: within a few milliseconds by the times they came (when the platform stamps them),
-  // and in any case within a frame or so.
+  const int64_t now = int64_t(p_.micros());
+  // The control just learned, still moving: watched on (for a couple of seconds at most), its
+  // values kept, as its twin may come a message or two behind.
+  if (m.status == was.status && m.data1 == was.data1 && m.source == was.source && m.port == was.port) {
+    if (now - twin_start_us_ < 2000000) {
+      twin_values_[m.data2 & 127] = true;
+      twin_of_ = m;
+      twin_us_ = now;
+    }
+    return false;
+  }
+  // At once: within a frame or so of its last message, and by the times they came (when the
+  // platform stamps them) within a few hundredths of a second.
   const bool stamped = m.time_us != 0 && was.time_us != 0;
-  if (int64_t(p_.micros()) - twin_us_ > 100000 || (stamped && std::llabs(m.time_us - was.time_us) > 10000)) {
+  if (now - twin_us_ > 100000 || (stamped && std::llabs(m.time_us - was.time_us) > 30000)) {
     twin_watch_ = false;
+    p_.log(("MIDI: " + MidiSource{MidiSource::Cc, was.channel(), was.data1}.label() +
+            (was.port > 0 ? " (port " + std::to_string(was.port + 1) + ")" : "") +
+            " learned; no twin came from another port")
+               .c_str());
     return false;
   }
   if (!is_cc(m) || m.data1 == 64 || m.data1 == 1 || m.source != was.source || m.port == was.port ||
-      m.data2 != was.data2 || (m.data1 == was.data1 && m.channel() == was.channel()))
+      !twin_values_[m.data2 & 127] || (m.data1 == was.data1 && m.channel() == was.channel()))
     return false;
   twin_watch_ = false;
   const MidiMapping* learned = midi_map_.find(was);
@@ -201,18 +221,20 @@ bool App::take_twin(const MidiMessage& m) {
   MidiTarget nothing;
   nothing.kind = MidiTarget::Action;
   nothing.action = MidiAction::Ignore;
+  int step = -1;  // the setup's step that learned it
+  for (size_t i = 0; i < setup_got_.size(); ++i)
+    if (setup_got_[i] == first) step = int(i);
   if (keep_twin) {
     const MidiTarget target = learned->target;
-    set_midi_mapping(MidiMapping{twin, target});
-    set_midi_mapping(MidiMapping{first, nothing});
-    for (MidiSource& s : setup_got_)
-      if (s == first) s = twin;
-    setup_twins_.push_back(first);
+    set_midi_mapping(MidiMapping{twin, target}, true);  // beside the first, which is then ignored:
+    set_midi_mapping(MidiMapping{first, nothing});      // another bank's knob for it stays
+    if (step >= 0) setup_got_[size_t(step)] = twin;
+    setup_twins_.push_back({first, step});
     const int i = midi_map_.index_of(m);
     if (i >= 0 && target.is_value()) pickups_[size_t(i)].last_in = m.data2;
   } else {
     set_midi_mapping(MidiMapping{twin, nothing});
-    setup_twins_.push_back(twin);
+    setup_twins_.push_back({twin, step});
   }
   return true;
 }
@@ -221,19 +243,27 @@ bool App::take_twin(const MidiMessage& m) {
 
 std::vector<App::SetupStep> App::controller_setup_steps() {
   std::vector<SetupStep> v;
-  for (int i = 0; i < kSoundSlots; ++i) {
-    MidiTarget t;
-    t.kind = MidiTarget::Slot;
-    t.slot = i;
-    v.push_back({"Turn knob " + std::to_string(i + 1), "Knob " + std::to_string(i + 1), t, false});
-  }
-  for (int i = 0; i < 4; ++i) {
-    MidiTarget t;
-    t.kind = MidiTarget::Track;
-    t.track = i;
-    t.param = kParamLevel;
-    v.push_back({"Move fader " + std::to_string(i + 1), "Fader " + std::to_string(i + 1), t, false});
-  }
+  // The knobs on the current track's sound settings and the faders on tracks 1-4; in the second
+  // bank, the knobs again (a second control for each) and the faders on tracks 5-8.
+  auto knobs_and_faders = [&v](int bank) {
+    const std::string second = bank == 2 ? ", second bank" : "", mark = bank == 2 ? " (bank 2)" : "";
+    for (int i = 0; i < kSoundSlots; ++i) {
+      MidiTarget t;
+      t.kind = MidiTarget::Slot;
+      t.slot = i;
+      const std::string n = std::to_string(i + 1);
+      v.push_back({"Turn knob " + n + second, "Knob " + n + mark, t, false, bank, bank == 2});
+    }
+    for (int i = 0; i < 4; ++i) {
+      MidiTarget t;
+      t.kind = MidiTarget::Track;
+      t.track = (bank - 1) * 4 + i;
+      t.param = kParamLevel;
+      const std::string n = std::to_string(i + 1);
+      v.push_back({"Move fader " + n + second, "Fader " + n + mark, t, false, bank, false});
+    }
+  };
+  knobs_and_faders(1);
   const struct {
     MidiAction a;
     const char* prompt;
@@ -245,8 +275,8 @@ std::vector<App::SetupStep> App::controller_setup_steps() {
       {MidiAction::Loop, "Press Loop", "Loop"},
       {MidiAction::Rewind, "Press << (rewind)", "<< (rewind)"},
       {MidiAction::Forward, "Press >> (forward)", ">> (forward)"},
-      {MidiAction::PrevTrack, "Press Bank <", "Bank <"},
-      {MidiAction::NextTrack, "Press Bank >", "Bank >"},
+      {MidiAction::PrevTrack, "Press Track < (not Bank)", "Track <"},
+      {MidiAction::NextTrack, "Press Track > (not Bank)", "Track >"},
   };
   for (const auto& b : buttons) {
     MidiTarget t;
@@ -254,13 +284,13 @@ std::vector<App::SetupStep> App::controller_setup_steps() {
     t.action = b.a;
     v.push_back({b.prompt, b.label, t, true});
   }
-  for (int i = 0; i < 4; ++i) {
-    MidiTarget t;
-    t.kind = MidiTarget::Track;
-    t.track = 4 + i;
-    t.param = kParamLevel;
-    v.push_back({"Fader " + std::to_string(i + 1) + ", second bank", "Fader " + std::to_string(i + 1) + " (bank 2)", t, false});
-  }
+  // The bank buttons: they switch what the knobs and faders send, and do nothing else here.
+  MidiTarget nothing;
+  nothing.kind = MidiTarget::Action;
+  nothing.action = MidiAction::Ignore;
+  v.push_back({"Press Bank > (nothing? Bank <)", "Bank button", nothing, true, 2, false});
+  knobs_and_faders(2);
+  v.push_back({"Press the other Bank button", "Other bank button", nothing, true, 2, false});
   return v;
 }
 
@@ -303,17 +333,45 @@ void App::setup_panel() {
   select_inspector_row(2);  // Skip this one: A skips
 }
 
+int App::setup_bank_step() const {
+  for (size_t i = 0; i < setup_steps_.size(); ++i)
+    if (setup_steps_[i].bank == 2 && setup_steps_[i].button) return int(i);
+  return -1;
+}
+
 void App::setup_next() {
   ++setup_step_;
   if (setup_step_ == int(setup_steps_.size())) {
+    setup_order_banks();
     int got = 0;
     for (const MidiSource& s : setup_got_) got += s.number >= 0;
-    message("Controller set up: " + std::to_string(got) + " controls learned (faders back on bank 1)", 6);
-  } else if (setup_steps_[size_t(setup_step_)].target.kind == MidiTarget::Track &&
-             setup_steps_[size_t(setup_step_)].target.track == 4) {
-    message("Switch the faders to their second bank (the keyboard's Bank >), then move fader 1", 8);
+    message("Controller set up: " + std::to_string(got) + " controls learned", 6);
+  } else if (setup_step_ == setup_bank_step()) {
+    message("A second bank? Press the keyboard's Bank > (if nothing comes, Bank <); Skip if none", 8);
   }
   invalidate_all();
+}
+
+// The faders' two banks in order: the one with the lower numbers on tracks 1-4, whichever the
+// keyboard was on when the setup began.
+void App::setup_order_banks() {
+  std::vector<int> first, second;  // the fader steps of each bank, in order
+  for (size_t i = 0; i < setup_steps_.size(); ++i)
+    if (setup_steps_[i].target.kind == MidiTarget::Track)
+      (setup_steps_[i].bank == 1 ? first : second).push_back(int(i));
+  int compare = -1;  // the first fader learned in both
+  for (size_t k = 0; k < first.size() && k < second.size() && compare < 0; ++k)
+    if (setup_got_[size_t(first[k])].number >= 0 && setup_got_[size_t(second[k])].number >= 0) compare = int(k);
+  if (compare < 0 || setup_got_[size_t(second[size_t(compare)])].number > setup_got_[size_t(first[size_t(compare)])].number)
+    return;
+  for (size_t k = 0; k < first.size() && k < second.size(); ++k) {
+    MidiSource& a = setup_got_[size_t(first[k])];
+    MidiSource& b = setup_got_[size_t(second[k])];
+    if (a.number < 0 || b.number < 0) continue;
+    set_midi_mapping(MidiMapping{a, setup_steps_[size_t(second[k])].target});
+    set_midi_mapping(MidiMapping{b, setup_steps_[size_t(first[k])].target});
+    std::swap(a, b);
+  }
 }
 
 bool App::setup_feed(const MidiMessage& m) {
@@ -328,15 +386,31 @@ bool App::setup_feed(const MidiMessage& m) {
     message("That's a key (channel " + std::to_string(keys_channel_ + 1) + "): press the button, or Skip", 3);
     return true;
   }
+  // A knob or fader of the first bank while the second's is asked for: the keyboard is still on
+  // its first bank. Back to the bank button.
+  auto still_first_bank = [&](int learned_at) {
+    if (st.bank != 2 || st.button || learned_at < 0 || setup_steps_[size_t(learned_at)].bank != 1 ||
+        setup_steps_[size_t(learned_at)].button)
+      return;
+    setup_step_ = setup_bank_step();
+    message("Still the first bank: press the other Bank button, then move it again", 6);
+    invalidate_all();
+  };
   // A twin ignored in this setup, still turning. (One ignored before can be learned again: on a
   // handheld that doesn't hear the other port, it's the only one there.)
-  for (const MidiSource& s : setup_twins_)
-    if (s.matches(m)) return true;
+  for (const auto& tw : setup_twins_)
+    if (tw.first.matches(m)) {
+      still_first_bank(tw.second);
+      return true;
+    }
   const MidiSource src{cc ? MidiSource::Cc : MidiSource::Note, m.channel(), m.data1};
   for (size_t i = 0; i < setup_got_.size(); ++i)  // one learned already: still turning, or let go
-    if (int(i) != setup_step_ && setup_got_[i] == src) return true;
+    if (int(i) != setup_step_ && setup_got_[i] == src) {
+      still_first_bank(int(i));
+      return true;
+    }
   setup_got_[size_t(setup_step_)] = src;
-  set_midi_mapping(MidiMapping{src, st.target});
+  set_midi_mapping(MidiMapping{src, st.target}, st.also);
   const int i = midi_map_.index_of(m);
   if (i >= 0 && !st.button) pickups_[size_t(i)].last_in = m.data2;
   if (!st.button) watch_twin(m);  // buttons: none seen sent twice, and the next button mustn't be taken for one

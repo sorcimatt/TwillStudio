@@ -603,11 +603,17 @@ layout was made for the M-Audio Oxygen Pro Mini in its Preset mode.
   22-25 on the DAW port (port 3); faders 33-36 and 12-15; transport only on port 3 (Play 118, Stop
   117, Record 119, Loop 114, << 115, >> 116, pressed 127 and let go 0); Bank < and > CC 110 and 111
   on its own port, 127 when pressed and 127 again when let go; Shift + Stop CC 121 and 123 at 0 on
-  all 16 channels. **Twins:** a control just learned whose twin follows at once (another port, the
-  same value, within 10 ms by the stamps and 100 ms by the frame) keeps one number and writes the
-  other as `ignore`: kept is one that isn't 120-127 (channel mode messages: all notes off...), else
-  the lower port's. Both arrival orders give the same map. A twin ignored before can be learned
-  again by the setup (a handheld that reads only one port has only that one).
+  all 16 channels. **Banks:** the bank buttons switch the knobs and faders to a second bank, 4
+  numbers on (seen on the PC: knobs 26-29 and 124-127, faders 37-39 and 16-19; fader 4's 40 is
+  inferred), and at the end of the range a bank button may send nothing.
+  **Twins:** a control just learned is watched while it moves; a twin is a CC from another port of
+  the same device with a value the control sent meanwhile (it may come a message or two behind),
+  within 100 ms of the control's last message by the frame and 30 ms by the stamps. One number is
+  kept and the other written as `ignore`: kept is one that isn't 120-127 (channel mode messages:
+  all notes off...), else the lower port's. Both arrival orders give the same map. A watch that ends
+  with no twin is logged ("learned; no twin came from another port"): on the PC, fader 4's twin was
+  once missed by the first watch, probably because it ended at the control's own next message. A twin ignored
+  before can be learned again by the setup (a handheld that reads only one port has only that one).
   **Buttons:** a second 127 within 1.5 s with no release between is the release, not a press.
   **Panic:** CC 120 or 123 only at 0 counts as all notes off, so a knob on those numbers isn't one.
 
@@ -623,18 +629,27 @@ layout was made for the M-Audio Oxygen Pro Mini in its Preset mode.
   synth; start, cutoff, resonance, release on a sample; cutoff, resonance, drive, release on a kit;
   attack, cutoff, resonance, release on a multisample or SoundFont), a setting of one track
   (`track 3 100`), the mix (`master 304`), or an action (play, stop, record, loop, rewind,
-  forward, previous track, next track).
+  forward, previous track, next track), or nothing (`ignore`: a twin, a bank button). A thing can
+  have more than one control (the same knob in two banks: `MidiMap::add`); Learn replaces them all,
+  and forgetting forgets them all.
 - **Pickup:** a knob or fader takes over a setting only once it reaches or passes its value, and
   lets go when the setting changes some other way (by hand, an undo, another track), so the sound
   never jumps. A turn is one undo step (consecutive changes to a setting merge).
 - **Learn:** Select + Y on a setting in the sound view, the mixer or the effects panel, then move a
   knob; Select + Y again forgets its knob. Learn takes CCs only, so keys go on playing.
-- **Set up a controller** (main menu, MIDI): twenty steps, each learned as the control moves or
+- **Set up a controller** (main menu, MIDI): 26 steps, each learned as the control moves or
   skipped: knobs 1-4 on the sound settings, faders 1-4 on track levels 1-4, Play, Stop, Record,
-  Loop, rewind, forward, Bank < and > on the previous and next track, and the faders' second bank
-  on tracks 5-8. A control already learned in the setup, a button's release, the pedal and the mod
-  wheel are never taken for the next step; nor is a note on the channel the keys play on (a key
-  touched by mistake), only a pad's or a button's.
+  Loop, rewind, forward, Track < and > on the previous and next track (not the Oxygen's bank
+  buttons); then a bank button (Bank >, or Bank < if that sends nothing), the knobs again on the
+  same sound settings, the faders on tracks 5-8, and the other bank button. The bank buttons are
+  learned as `ignore`: on a two-bank keyboard they switch the knobs and faders, so they do nothing
+  else (and aren't passed on to a MIDI Out track). It doesn't matter which bank the keyboard starts
+  on: at the end the faders' bank with the lower numbers goes on tracks 1-4. A first-bank knob or
+  fader where the second's is asked for means the bank didn't switch: back to the bank button step,
+  "Still the first bank". The full Oxygen Pro Mini map is 41 lines: the mod wheel, 8 knobs, 8
+  faders, their 16 twins, 6 transport buttons, 2 bank buttons. A control already learned in the
+  setup, a button's release, the pedal and the mod wheel are never taken for the next step; nor is
+  a note on the channel the keys play on (a key touched by mistake), only a pad's or a button's.
 - **Pedal, wheels:** the sustain pedal (CC 64) holds keys let go of until it comes up; the pitch
   wheel bends the current track two semitones either way (Engine::set_live_bend, live playback
   only) and moves with it to another track; the mod wheel starts out mapped to the current track's

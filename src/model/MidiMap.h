@@ -12,7 +12,8 @@
 //   a setting of the whole mix        "master 304"   the reverb size
 //   an action                         "play", "stop", "record", "loop", "rewind", "forward",
 //                                     "previous track", "next track"
-//   nothing (a knob's twin)          "ignore"
+//   nothing (a knob's twin, a bank   "ignore"
+//   button)
 //
 // The file, one control a line ('#' starts a comment):
 //   cc 21 ch 1 = sound 1
@@ -33,8 +34,9 @@ namespace twill {
 
 constexpr const char* kMidiMapFile = "midimap.txt";
 
-// Ignore: a control's twin, the same knob sent again on another of the keyboard's ports with
-// another number (the Oxygen Pro), taken and dropped so it does nothing ("all notes off" among them).
+// Ignore: a control taken and dropped so it does nothing: a knob's twin, the same knob sent again on
+// another of the keyboard's ports with another number (the Oxygen Pro; "all notes off" among them),
+// or a keyboard's bank button, which switches what its knobs and faders send.
 enum class MidiAction : uint8_t { None, Play, Stop, Record, Loop, Rewind, Forward, PrevTrack, NextTrack, Ignore };
 const char* midi_action_name(MidiAction a);  // "play", "previous track"; as the file has them
 std::string midi_action_label(MidiAction a);  // "Play", "Previous track"; as the app shows them
@@ -88,7 +90,10 @@ class MidiMap {
   // Adds a mapping, dropping any other from the same control or to the same target (one knob does
   // one thing, and one thing has one knob); any number of controls can be ignored.
   void set(const MidiMapping& m);
-  bool forget(const MidiTarget& t);  // false if nothing had it
+  // Adds a mapping, dropping only another from the same control: a second knob for the same thing
+  // (the same knob in a keyboard's second bank sends another number). The file reads this way.
+  void add(const MidiMapping& m);
+  bool forget(const MidiTarget& t);  // every control it had; false if none
   const MidiMapping* for_target(const MidiTarget& t) const;
   bool operator==(const MidiMap& o) const;
   // The map a controller starts with: the mod wheel (CC 1, any channel) on the current track's

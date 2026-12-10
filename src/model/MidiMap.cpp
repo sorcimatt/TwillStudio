@@ -122,7 +122,7 @@ std::string target_comment(const MidiTarget& t) {
     case MidiTarget::Track: return "track " + std::to_string(t.track + 1) + "'s " + name;
     case MidiTarget::Master: return name;
     case MidiTarget::Action:
-      return t.action == MidiAction::Ignore ? "a knob's twin, from another port: does nothing" : "";
+      return t.action == MidiAction::Ignore ? "does nothing: a knob's twin from another port, or a bank button" : "";
     default: return "";
   }
 }
@@ -191,7 +191,7 @@ MidiMap MidiMap::parse(const std::string& text, int* bad) {
       ++wrong;
       continue;
     }
-    map.set(m);
+    map.add(m);
   }
   if (bad) *bad = wrong;
   return map;
@@ -228,25 +228,34 @@ const MidiMapping* MidiMap::find(const MidiMessage& m) const {
 }
 
 void MidiMap::set(const MidiMapping& m) {
+  const bool ignored = m.target.kind == MidiTarget::Action && m.target.action == MidiAction::Ignore;
+  if (!ignored) forget(m.target);
+  add(m);
+}
+
+void MidiMap::add(const MidiMapping& m) {
   for (size_t i = 0; i < list.size();) {
     const MidiSource& s = list[i].source;
     // The same control: the same kind and number, on a channel either would hear.
     const bool same_control = s.kind == m.source.kind && s.number == m.source.number &&
                               (s.channel < 0 || m.source.channel < 0 || s.channel == m.source.channel);
-    const bool ignored = m.target.kind == MidiTarget::Action && m.target.action == MidiAction::Ignore;
-    if (same_control || (list[i].target == m.target && !ignored)) list.erase(list.begin() + long(i));
+    if (same_control) list.erase(list.begin() + long(i));
     else ++i;
   }
   list.push_back(m);
 }
 
 bool MidiMap::forget(const MidiTarget& t) {
-  for (size_t i = 0; i < list.size(); ++i)
+  bool had = false;
+  for (size_t i = 0; i < list.size();) {
     if (list[i].target == t) {
       list.erase(list.begin() + long(i));
-      return true;
+      had = true;
+    } else {
+      ++i;
     }
-  return false;
+  }
+  return had;
 }
 
 const MidiMapping* MidiMap::for_target(const MidiTarget& t) const {

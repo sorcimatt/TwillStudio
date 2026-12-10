@@ -355,7 +355,10 @@ class App {
   bool has_knob(int track, ParamId id) const;
   // Main menu > Set up a controller: a step at a time, "move knob 1", "press Play"..., each control
   // learned as it's moved (or skipped), for the ready-made layout: knobs on the current track's
-  // sound, faders on track levels, the transport buttons, and the bank buttons on the track.
+  // sound, faders on track levels, the transport buttons, the track buttons; then a bank button and
+  // the knobs and faders again, for a keyboard whose bank buttons switch what they send: the knobs
+  // on the same sound settings, the faders on tracks 5-8 (the bank with the lower numbers gets
+  // tracks 1-4, whichever the keyboard started on), the bank buttons doing nothing else.
   static constexpr const char* kSetupTitle = "Set up a controller";
   void open_controller_setup();
   bool controller_setup_open() const { return setup_step_ >= 0; }
@@ -370,6 +373,8 @@ class App {
     std::string label;   // "Knob 1"
     MidiTarget target;
     bool button = false;  // a button: a note or a CC pressed; else a knob or fader (a CC)
+    int bank = 1;         // 2: after the bank button, the knobs and faders' second bank
+    bool also = false;    // a second control for the same thing (MidiMap::add())
   };
   static std::vector<SetupStep> controller_setup_steps();
 
@@ -475,11 +480,13 @@ class App {
   // MIDI controls (AppMidiControls.cpp).
   void load_midi_map();
   void save_midi_map();
-  void set_midi_mapping(const MidiMapping& m);  // into the map, saved
+  void set_midi_mapping(const MidiMapping& m, bool also = false);  // into the map, saved; also: add()
   bool learn_feed(const MidiMessage& m);  // true: taken by Learn
   bool ignored(const MidiMessage& m) const;  // a knob's twin, learned as nothing
   void watch_twin(const MidiMessage& m);
   bool take_twin(const MidiMessage& m);    // true: the twin of the control just learned
+  int setup_bank_step() const;  // the setup's bank button step; -1 if none
+  void setup_order_banks();     // the faders' bank with the lower numbers on tracks 1-4
   bool setup_feed(const MidiMessage& m);  // true: taken by the setup
   void setup_next();                      // the step after this one (or done)
   void setup_panel();                     // its rows, as the steps stand
@@ -498,13 +505,15 @@ class App {
   std::string learn_name_;
   uint64_t learn_until_us_ = 0;
   std::vector<SetupStep> setup_steps_;
-  std::vector<MidiSource> setup_twins_;  // twins ignored in this setup (take_twin())
+  // Twins ignored in this setup (take_twin()), with the step their control was learned in.
+  std::vector<std::pair<MidiSource, int>> setup_twins_;
   std::vector<MidiSource> setup_got_;  // per step: what it learned (number -1: skipped / not yet)
   int setup_step_ = -1;
   MidiMessage last_in_;
   // The control just learned, watched a moment for its twin from another port (take_twin()).
-  MidiMessage twin_of_;
-  int64_t twin_us_ = 0;
+  MidiMessage twin_of_;  // its latest message
+  int64_t twin_us_ = 0, twin_start_us_ = 0;
+  std::vector<bool> twin_values_ = std::vector<bool>(128, false);  // the values it has sent meanwhile
   bool twin_watch_ = false;
   bool have_last_in_ = false;
   bool sustain_ = false;
