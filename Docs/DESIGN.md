@@ -650,6 +650,11 @@ layout was made for the M-Audio Oxygen Pro Mini in its Preset mode.
   faders, their 16 twins, 6 transport buttons, 2 bank buttons. A control already learned in the
   setup, a button's release, the pedal and the mod wheel are never taken for the next step; nor is
   a note on the channel the keys play on (a key touched by mistake), only a pad's or a button's.
+  A button's release is a 0, or 127 again within 1.5 s (as when playing). The one exception: a
+  button learned as Track < or > and pressed again at a bank step is a bank button after all (the
+  Oxygen Pro Mini has no Track buttons, and its Bank buttons get pressed there): it moves to the
+  bank step, and Track < or > is left skipped. The same bank button at the other bank step asks for
+  the other one.
 - **Pedal, wheels:** the sustain pedal (CC 64) holds keys let go of until it comes up; the pitch
   wheel bends the current track two semitones either way (Engine::set_live_bend, live playback
   only) and moves with it to another track; the mod wheel starts out mapped to the current track's

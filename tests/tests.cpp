@@ -5320,6 +5320,9 @@ void test_midi_twin_ports() {
   for (int k = 0; k < 4; ++k)
     for (int v = 30; v < 35; ++v) twins(16 + k, 37 + k, v);
   CHECK(ui.app.controller_setup_step() == 25);
+  press(111, 0, true);  // the same Bank button again: asked for the other
+  CHECK(ui.app.controller_setup_step() == 25);
+  CHECK(ui.app.message_text().find("press the other one") != std::string::npos);
   press(110, 0, true);
   CHECK(ui.app.controller_setup_step() == 26);
   ui.tap(kB);
@@ -5435,12 +5438,17 @@ void test_midi_twin_ports() {
     for (int v = 30; v < 35; ++v) twins_own_first(16 + k, 37 + k, v);
   CHECK(ui.app.controller_setup_step() == 8);
   for (int cc : {118, 117, 119, 114, 115, 116}) press(cc, 2, false);
-  CHECK(ui.go_to_row("Skip this one"));
-  ui.tap(kA, 0, 2);
-  // Bank > at its end: it sends, but the knobs stay. Knob 1 then is the first bank's: back to the
-  // bank button. Bank < switches.
+  // No Track buttons, and the Bank buttons pressed for them: learned as Track < and >, for now.
+  press(110, 0, true);
+  press(111, 0, true);
+  CHECK(ui.app.controller_setup_step() == 16);
+  CHECK(ui.app.midi_map().find(MidiMessage{0xB0, 111, 127})->target.action == MidiAction::NextTrack);
+  // Bank > at its end: it sends, but the knobs stay. It's a Bank button after all, no longer Track >.
+  // Knob 1 then is the first bank's: back to the bank button. Bank < switches, and is no longer
+  // Track <.
   press(111, 0, true);
   CHECK(ui.app.controller_setup_step() == 17);
+  CHECK(ui.app.midi_map().find(MidiMessage{0xB0, 111, 127})->target.action == MidiAction::Ignore);
   twins_own_first(26, 124, 40);
   CHECK(ui.app.controller_setup_step() == 16);
   CHECK(ui.app.message_text().find("Still the first bank") != std::string::npos);

@@ -509,6 +509,9 @@ class App {
   std::vector<std::pair<MidiSource, int>> setup_twins_;
   std::vector<MidiSource> setup_got_;  // per step: what it learned (number -1: skipped / not yet)
   int setup_step_ = -1;
+  // The button just learned in the setup, still down: its release may be a second 127.
+  MidiSource setup_down_{MidiSource::Cc, -1, -1};
+  int64_t setup_down_us_ = 0;
   MidiMessage last_in_;
   // The control just learned, watched a moment for its twin from another port (take_twin()).
   MidiMessage twin_of_;  // its latest message

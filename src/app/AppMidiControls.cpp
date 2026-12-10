@@ -298,6 +298,7 @@ void App::open_controller_setup() {
   setup_steps_ = controller_setup_steps();
   setup_got_.assign(setup_steps_.size(), MidiSource{MidiSource::Cc, -1, -1});
   setup_twins_.clear();
+  setup_down_ = MidiSource{MidiSource::Cc, -1, -1};
   setup_step_ = 0;
   learn_ = MidiTarget{};
   setup_panel();
@@ -380,6 +381,14 @@ bool App::setup_feed(const MidiMessage& m) {
   if (cc && (m.data1 == 64 || m.data1 == 1)) return false;   // the pedal and the mod wheel go on working
   if (setup_step_ >= int(setup_steps_.size())) return true;  // done: nothing acts till it's closed
   const SetupStep& st = setup_steps_[size_t(setup_step_)];
+  const MidiSource src{cc ? MidiSource::Cc : MidiSource::Note, m.channel(), m.data1};
+  // The button just learned, let go: a 0, or 127 again soon after (the Oxygen Pro's bank buttons),
+  // as when playing (midi_control()). Not taken for the next step's button.
+  if (cc && setup_down_ == src) {
+    const bool let_go = m.data2 < 64 || int64_t(p_.micros()) - setup_down_us_ < 1500000;
+    setup_down_ = MidiSource{MidiSource::Cc, -1, -1};
+    if (let_go) return true;
+  }
   if (!st.button && !cc) return true;                        // a key isn't a knob (and plays nothing now)
   if (st.button && cc && m.data2 < 64) return true;          // a button let go
   if (st.button && !cc && m.channel() == keys_channel_) {    // a key, not a pad or a button
@@ -403,9 +412,26 @@ bool App::setup_feed(const MidiMessage& m) {
       still_first_bank(tw.second);
       return true;
     }
-  const MidiSource src{cc ? MidiSource::Cc : MidiSource::Note, m.channel(), m.data1};
+  // Is step i one of the Bank buttons' steps? Track < or >?
+  auto bank_button = [&](size_t i) {
+    return setup_steps_[i].button && setup_steps_[i].target.kind == MidiTarget::Action &&
+           setup_steps_[i].target.action == MidiAction::Ignore;
+  };
+  auto track_button = [&](size_t i) {
+    return setup_steps_[i].button && setup_steps_[i].target.kind == MidiTarget::Action &&
+           (setup_steps_[i].target.action == MidiAction::PrevTrack ||
+            setup_steps_[i].target.action == MidiAction::NextTrack);
+  };
   for (size_t i = 0; i < setup_got_.size(); ++i)  // one learned already: still turning, or let go
     if (int(i) != setup_step_ && setup_got_[i] == src) {
+      // A keyboard with no Track buttons: its Bank button pressed at Track < or >. It's a bank
+      // button after all, no longer a track one.
+      if (bank_button(size_t(setup_step_)) && track_button(i)) {
+        setup_got_[i] = MidiSource{MidiSource::Cc, -1, -1};
+        break;
+      }
+      if (bank_button(size_t(setup_step_)) && bank_button(i))
+        message("That Bank button is learned: press the other one, or Skip", 4);
       still_first_bank(int(i));
       return true;
     }
@@ -414,6 +440,10 @@ bool App::setup_feed(const MidiMessage& m) {
   const int i = midi_map_.index_of(m);
   if (i >= 0 && !st.button) pickups_[size_t(i)].last_in = m.data2;
   if (!st.button) watch_twin(m);  // buttons: none seen sent twice, and the next button mustn't be taken for one
+  if (st.button && cc) {
+    setup_down_ = src;
+    setup_down_us_ = int64_t(p_.micros());
+  }
   setup_next();
   return true;
 }
