@@ -559,11 +559,27 @@ worked out block by block with the engine's own gate formulas: its level, and it
 open the filter is), with how long the note lasts. Chiptune Arp shows the app's own envelope for it
 (no brightness); engines that make their own envelope say so instead.
 
+#### Sound picker (this fork, 2026-12-11)
+
+- **What:** the Sound row opens lists of lists (`app/SoundPicker.h`): DX7 sounds by kind (a kind
+  with one category bank is that bank; with several, a list of them), DX7 banks (Twill's own three,
+  then every `.syx` in the banks folder by folder, three deep, each opening into its 32 sounds by
+  name), Synth engines, Sampler, SoundFonts and MIDI out, and "DX7: a bank file..." (the browser).
+  The title shows the way down ("Sound > DX7 banks > Dexed"). It opens at the track's sound, on it
+  and nothing tried; else at the top.
+- **Keys:** in a list of lists Up/Down choose, A or Right opens, B or Left goes back up (at the top:
+  closes), X closes. In a list of sounds Up/Down try each (heard), Left/Right the list beside it
+  (the next bank) at the same place, A keeps, B goes back up and puts the old sound back, X closes
+  and puts it back, Y listens. Trying stays one undo step.
+- **How:** a bank's list is read only when it's opened, stepped to or holds the track's sound, so
+  a big banks folder costs nothing until then. Silent "(empty)" voices are left out.
+
 #### SoundFonts (this fork, 2026-12-07)
 
-- **What:** `.sf2` files in `soundfonts/` play on a track. The sound picker has a group per
-  file ("SoundFont: GM"), listing its presets by name, bank and program. With no file there is a
-  single row, "SoundFont: none yet", which says where to put them. On the Sound page the
+- **What:** `.sf2` files in `soundfonts/` play on a track. The sound picker's SoundFonts list has
+  one per file, its presets by name, bank and program; a file of more than 40 presets (a General
+  MIDI set) by its sixteen instrument families, its drum kits apart. With no file there is a
+  single row, "SoundFonts: none yet", which says where to put them. On the Sound page the
   multisampler's preset row reads "SoundFont" and opens the picker.
 - **How:** a SoundFont preset is a Multi-mode sampler whose preset is `soundfonts/GM.sf2#0:1`
   (bank:program). The reader (`model/Sf2.cpp`, written from the SoundFont 2.04 specification, so

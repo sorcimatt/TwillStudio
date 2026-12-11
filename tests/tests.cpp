@@ -3021,7 +3021,7 @@ void test_ui_enter_chooses_in_lists() {
   CHECK(!iv.browsing() && !ui.platform.enter_chooses);
   ui.tap(kA);  // the first row, the sound: its picker
   CHECK(iv.browsing() && ui.platform.enter_chooses);
-  ui.tap(kB);
+  ui.tap(kX);  // closed
   CHECK(!iv.browsing() && !ui.platform.enter_chooses);
 }
 
@@ -4456,79 +4456,122 @@ void test_ui_find_your_way() {
   CHECK(ui.app.inspector_title() == "Quick start" && ui.app.inspector_fields().size() == 9);
 }
 
-// The sound picker: DX7 sounds by category (from banks/Categories), Twill's own DX7 banks, the
-// other engines, sampler and MIDI out; moving tries each sound, B puts the old one back, A keeps
-// it, and the whole visit is one undo step.
+// The sound picker: lists of lists. DX7 sounds by kind (from banks/Categories), DX7 banks (Twill's
+// own, then the banks folder's by folder, each opening into its sounds by name, read only then), the
+// other engines, sampler and MIDI out; moving tries each sound, Left/Right the next bank, B puts the
+// old one back, A keeps it, and the whole visit is one undo step. It opens at the track's sound.
 void test_sound_picker() {
+  using namespace twill;
   UiDriver ui;
-  ui.platform.write_file("banks/Categories/Bass 1.syx", twill::make_fm_bank_sysex(plaits::fm_patches_table[0]));
-  ui.platform.write_file("banks/Categories/Synth & Lead 01.syx", twill::make_fm_bank_sysex(plaits::fm_patches_table[1]));
-  const std::vector<twill::PickerGroup> groups = twill::sound_picker_groups(ui.app);
+  ui.platform.write_file("banks/Categories/Bass 1.syx", make_fm_bank_sysex(plaits::fm_patches_table[0]));
+  ui.platform.write_file("banks/Categories/Synth & Lead 01.syx", make_fm_bank_sysex(plaits::fm_patches_table[1]));
+  std::vector<PickerGroup> groups = sound_picker_groups(ui.app);
   std::string labels;
-  for (const auto& g : groups) labels += g.label + "(" + std::to_string(g.items.size()) + "), ";
-  CHECK_MSG(labels == "DX7: Bass(32), DX7: Synth & Lead(32), DX7: Twill's own(96), Synth engines(21), "
-                      "Sampler: drums, samples(4), SoundFont: none yet(0), MIDI out: an external synth(0), "
-                      "DX7: a bank file...(0), ",
+  for (const auto& g : groups) {
+    labels += g.label;
+    if (!g.groups.empty()) labels += "[" + std::to_string(g.groups.size()) + "]";
+    if (!g.items.empty()) labels += "(" + std::to_string(g.items.size()) + ")";
+    labels += ", ";
+  }
+  CHECK_MSG(labels == "DX7 sounds by kind[2], DX7 banks[2], Synth engines(21), Sampler: drums, samples(4), "
+                      "SoundFonts: none yet, MIDI out: an external synth, DX7: a bank file..., ",
             "%s", labels.c_str());
-  if (groups.size() < 4) return;
-  twill::Track t;
-  twill::apply_picker_item(t, groups[0].items[5]);
-  CHECK(t.instrument == twill::InstrumentType::Macro && t.macro.engine == 2 && t.fm_bank == "banks/Categories/Bass 1.syx" &&
-        twill::fm_patch_index(t) == 5);
-  int g = -1, i = -1;
-  twill::find_in_picker(groups, t, g, i);
-  CHECK(g == 0 && i == 5);
-  twill::apply_picker_item(t, groups[2].items[40]);  // Twill's own bank 2, patch 9
-  CHECK(t.fm_bank.empty() && t.macro.engine == 3 && twill::fm_patch_index(t) == 8);
-  twill::find_in_picker(groups, t, g, i);
-  CHECK(g == 2 && i == 40);
-  // The sampler group lists the four sampler engines; Drum kit on a track with no pads loads the
-  // factory kit, as the Engine row does.
+  if (groups.size() < 4 || groups[0].groups.size() < 2 || groups[1].groups.size() < 2) return;
+  // A kind of one bank is that bank, not read till it's opened.
+  PickerGroup& bass = groups[0].groups[0];
+  CHECK(bass.label == "Bass" && bass.is_bank() && bass.items.empty());
+  CHECK(read_picker_bank(ui.app, bass) && bass.items.size() == 32 && bass.items[5].where == "#6" && bass.right == "32 sounds");
+  // DX7 banks: Twill's own three, then the banks folder's.
+  CHECK(groups[1].groups[0].label == "Twill's own" && groups[1].groups[0].groups.size() == 3);
+  CHECK(groups[1].groups[1].label == "Categories" && groups[1].groups[1].groups.size() == 2 &&
+        groups[1].groups[1].groups[0].label == "Bass 1");
+  Track t;
+  apply_picker_item(t, bass.items[5]);
+  CHECK(t.instrument == InstrumentType::Macro && t.macro.engine == 2 && t.fm_bank == "banks/Categories/Bass 1.syx" &&
+        fm_patch_index(t) == 5);
+  std::vector<int> path;
+  int i = -1;
   {
-    const twill::PickerGroup& sg = groups[4];
+    std::vector<PickerGroup> fresh = sound_picker_groups(ui.app);  // found by kind first, its bank read
+    find_in_picker(ui.app, fresh, t, path, i);
+    CHECK(path == std::vector<int>({0, 0}) && i == 5 && fresh[0].groups[0].read && !fresh[0].groups[1].read);
+  }
+  PickerGroup& own2 = groups[1].groups[0].groups[1];
+  CHECK(read_picker_bank(ui.app, own2));
+  apply_picker_item(t, own2.items[8]);  // Twill's own bank 2, patch 9
+  CHECK(t.fm_bank.empty() && t.macro.engine == 3 && fm_patch_index(t) == 8);
+  find_in_picker(ui.app, groups, t, path, i);
+  CHECK(path == std::vector<int>({1, 0, 1}) && i == 8);
+  // The sampler list: the four sampler engines; Drum kit on a track with no pads loads the factory
+  // kit, as the Engine row does.
+  {
+    const PickerGroup& sg = groups[3];
     CHECK(sg.items.size() == 4 && sg.items[0].label == "Drum kit" && sg.items[3].label == "Multisampler");
-    twill::Track k;
-    twill::apply_picker_item(k, sg.items[0]);
-    CHECK(k.instrument == twill::InstrumentType::Sampler && k.sampler.mode == twill::SamplerMode::Kit &&
+    Track k;
+    apply_picker_item(k, sg.items[0]);
+    CHECK(k.instrument == InstrumentType::Sampler && k.sampler.mode == SamplerMode::Kit &&
           k.sampler.kit[0].sample == "samples/Factory/36 Kick.wav");
-    twill::find_in_picker(groups, k, g, i);
-    CHECK(g == 4 && i == 0);
-    twill::apply_picker_item(k, sg.items[2]);  // Slicer: the pads stay underneath
-    CHECK(k.sampler.mode == twill::SamplerMode::Slice && !k.sampler.kit[0].sample.empty());
+    find_in_picker(ui.app, groups, k, path, i);
+    CHECK(path == std::vector<int>({3}) && i == 0);
+    apply_picker_item(k, sg.items[2]);  // Slicer: the pads stay underneath
+    CHECK(k.sampler.mode == SamplerMode::Slice && !k.sampler.kit[0].sample.empty());
   }
   // A sound preset of a DX7-bank sound keeps its bank file (copy_sound, save_sound, load_sound).
   {
-    twill::Track s;
-    twill::apply_picker_item(s, groups[0].items[5]);
-    twill::Track back;
+    Track s;
+    apply_picker_item(s, bass.items[5]);
+    Track back;
     std::string err;
-    const std::vector<uint8_t> bytes = twill::save_sound(s, "Bass test");
-    CHECK(twill::load_sound(bytes.data(), bytes.size(), back, err) && back.fm_bank == "banks/Categories/Bass 1.syx" &&
-          twill::fm_patch_index(back) == 5);
+    const std::vector<uint8_t> bytes = save_sound(s, "Bass test");
+    CHECK(load_sound(bytes.data(), bytes.size(), back, err) && back.fm_bank == "banks/Categories/Bass 1.syx" &&
+          fm_patch_index(back) == 5);
   }
 
-  // Through the screens: the Sound view's first row is "Sound"; A opens the picker.
-  twill::Track va = ui.app.project().tracks[size_t(ui.app.track())];
-  va.instrument = twill::InstrumentType::Macro;
-  va.macro.engine = 8;  // Virtual analog: the picker opens on "Synth engines", the fourth group
+  // Through the screens: the Sound view's first row is "Sound"; A opens the picker, on the track's
+  // sound (Virtual analog, in "Synth engines"), nothing tried.
+  Track va = ui.app.project().tracks[size_t(ui.app.track())];
+  va.instrument = InstrumentType::Macro;
+  va.macro.engine = 8;
   ui.app.history().change_track(ui.app.track(), va);
-  ui.app.show(twill::App::View::Instrument);
-  const twill::Track before = ui.app.project().tracks[size_t(ui.app.track())];
-  ui.tap(twill::kA);  // the groups
-  for (int k = 0; k < 3; ++k) ui.tap(twill::kUp);
-  ui.tap(twill::kA);  // into "DX7: Bass": its first sound, tried
-  const twill::Track& now = ui.app.project().tracks[size_t(ui.app.track())];
-  CHECK(now.fm_bank == "banks/Categories/Bass 1.syx" && twill::fm_patch_index(now) == 0);
-  ui.tap(twill::kDown);  // the next, tried in its place
-  CHECK(twill::fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 1);
-  ui.tap(twill::kB);  // back to the groups, the sound as it was
+  ui.app.show(App::View::Instrument);
+  const Track before = ui.app.project().tracks[size_t(ui.app.track())];
+  InstrumentView& iv = ui.app.instrument();
+  ui.tap(kA);
+  CHECK(iv.picking() && ui.app.project().tracks[size_t(ui.app.track())] == before);
+  ui.tap(kRight);  // not to the next top list
   CHECK(ui.app.project().tracks[size_t(ui.app.track())] == before);
-  ui.tap(twill::kA);
-  ui.tap(twill::kDown);
-  ui.tap(twill::kDown);
-  ui.tap(twill::kA);  // kept: patch 3
-  CHECK(twill::fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 2);
-  ui.tap(twill::kB, twill::kSelect);  // one undo: as before the picker
+  ui.tap(kB);  // up to the top lists, on "Synth engines"
+  ui.tap(kUp);
+  ui.tap(kUp);
+  ui.tap(kA);  // "DX7 sounds by kind"
+  ui.tap(kA);  // "Bass": its first sound, tried
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].fm_bank == "banks/Categories/Bass 1.syx" &&
+        fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 0);
+  ui.tap(kDown);  // the next, tried in its place
+  CHECK(fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 1);
+  ui.tap(kRight);  // the next bank, at the same place
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].fm_bank == "banks/Categories/Synth & Lead 01.syx" &&
+        fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 1);
+  ui.tap(kRight);  // none after it: stays
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].fm_bank == "banks/Categories/Synth & Lead 01.syx");
+  ui.tap(kLeft);
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].fm_bank == "banks/Categories/Bass 1.syx");
+  ui.tap(kB);  // back to the kinds, the sound as it was
+  CHECK(iv.picking() && ui.app.project().tracks[size_t(ui.app.track())] == before);
+  ui.tap(kA);
+  ui.tap(kDown);
+  ui.tap(kDown);
+  ui.tap(kA);  // kept: patch 3
+  CHECK(!iv.picking() && fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 2);
+  // Opened again: on it, in Bass, nothing tried; X closes.
+  const Track kept = ui.app.project().tracks[size_t(ui.app.track())];
+  ui.tap(kA);
+  CHECK(iv.picking() && ui.app.project().tracks[size_t(ui.app.track())] == kept);
+  ui.tap(kDown);
+  CHECK(fm_patch_index(ui.app.project().tracks[size_t(ui.app.track())]) == 3);
+  ui.tap(kX);  // closed, the sound as it was
+  CHECK(!iv.picking() && ui.app.project().tracks[size_t(ui.app.track())] == kept);
+  ui.tap(kB, kSelect);  // one undo: as before the picker
   CHECK(ui.app.project().tracks[size_t(ui.app.track())] == before);
 }
 
@@ -4741,22 +4784,25 @@ void test_app_soundfont() {
   std::string labels;
   for (int g = 0; g < int(groups.size()); ++g) {
     labels += groups[size_t(g)].label + ", ";
-    if (groups[size_t(g)].label == "SoundFont: Test") sg = g;
+    if (groups[size_t(g)].label == "SoundFonts") sg = g;
   }
-  CHECK_MSG(sg == 3 && labels.find("SoundFont: none yet") == std::string::npos, "%s", labels.c_str());
-  if (sg < 0) return;
-  const twill::PickerGroup& g = groups[size_t(sg)];
-  CHECK(g.items.size() == 4 && g.items[0].label == "Sine Lead" && g.items[0].where == "#1" && g.items[1].where == "#6" &&
+  CHECK_MSG(sg == 3 && labels.find("none yet") == std::string::npos, "%s", labels.c_str());
+  if (sg < 0 || groups[size_t(sg)].groups.empty()) return;
+  const twill::PickerGroup& g = groups[size_t(sg)].groups[0];  // a small file: its presets, no families
+  CHECK(g.label == "Test" && g.groups.empty() && g.items.size() == 4 && g.items[0].label == "Sine Lead" && g.items[0].where == "#1" && g.items[1].where == "#6" &&
         g.items[3].label == "Kit" && g.items[3].where == "drums 1" && g.items[1].bank == "soundfonts/Test.sf2#0:5");
 
   // Through the screens, from a synth track: the picker opens on its group.
   ui.app.show(twill::App::View::Instrument);
   const twill::Track before = ui.app.project().tracks[size_t(ui.app.track())];
-  int from = -1, item = -1;
-  twill::find_in_picker(groups, before, from, item);
-  ui.tap(twill::kA);
-  for (int k = std::max(0, from); k < sg; ++k) ui.tap(twill::kDown);
-  ui.tap(twill::kA);  // into "SoundFont: Test": "Sine Lead", tried
+  std::vector<int> path;
+  int item = -1;
+  twill::find_in_picker(ui.app, groups, before, path, item);
+  ui.tap(twill::kA);  // the picker, at the track's sound
+  for (size_t k = 0; k < path.size(); ++k) ui.tap(twill::kB);  // up to the top
+  for (int k = path.empty() ? 0 : path[0]; k < sg; ++k) ui.tap(twill::kDown);
+  ui.tap(twill::kA);  // "SoundFonts"
+  ui.tap(twill::kA);  // into "Test": "Sine Lead", tried
   const std::string lead = "soundfonts/Test.sf2#0:0";
   {
     const twill::Track& t = ui.app.project().tracks[size_t(ui.app.track())];
@@ -4789,8 +4835,8 @@ void test_app_soundfont() {
   ui.app.engine().live_note(ui.app.track(), 60, 0);
   // The picker finds it again in its group.
   groups = twill::sound_picker_groups(ui.app);
-  twill::find_in_picker(groups, ui.app.project().tracks[size_t(ui.app.track())], from, item);
-  CHECK(from == sg && item == 0);
+  twill::find_in_picker(ui.app, groups, ui.app.project().tracks[size_t(ui.app.track())], path, item);
+  CHECK(path == std::vector<int>({sg, 0}) && item == 0);
   // Too big: refused from the index, before any sample is read; the file is never read whole.
   ui.platform.budget = 1000;
   const int reads = ui.platform.reads, ranges = ui.platform.range_reads;

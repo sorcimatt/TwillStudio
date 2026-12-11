@@ -146,8 +146,9 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   sound.label = "Sound";
   sound.value = [&app, track] { return app.sound_summary(app.project().tracks[size_t(track)]); };
   sound.press = [this] { open_picker(); };
-  sound.help = "Choose the sound from lists: DX7 sounds by kind (Bass, Piano & Keys, Pads...), the other synth "
-               "engines, the sampler or MIDI out. Each one plays as you move to it. {A}: open the lists.";
+  sound.help = "Choose the sound from lists: DX7 sounds by kind (Bass, Piano & Keys, Pads...), DX7 banks (each "
+               "opens into its 32 sounds), the other synth engines, the sampler, SoundFonts or MIDI out. Each one "
+               "plays as you move to it; {Left}/{Right}: the next bank. {A}: open the lists, at this sound.";
   out.push_back(sound);
 
   Row inst;
@@ -836,14 +837,28 @@ void InstrumentView::open_picker() {
   const std::string& preset = app_.project().tracks[size_t(app_.track())].sampler.preset;
   if (is_sf2_ref(preset)) app_.retry_multisample(preset);
   picker_groups_ = sound_picker_groups(app_);
-  int g = -1, i = -1;
-  find_in_picker(picker_groups_, app_.project().tracks[size_t(app_.track())], g, i);
-  pick_group_ = std::max(0, g);  // the group the track's sound is in, selected
-  pick_item_ = -1;
+  // Opened where the track's sound is, on it (it's on the track already: not tried again); else at
+  // the top.
+  int item = -1;
+  find_in_picker(app_, picker_groups_, app_.project().tracks[size_t(app_.track())], pick_path_, item);
+  pick_sel_ = 0;
+  if (item >= 0) {
+    pick_sel_ = item;
+  } else if (!pick_path_.empty()) {  // MIDI out: its choice selected, at the top
+    pick_sel_ = pick_path_.back();
+    pick_path_.pop_back();
+  }
   pick_top_ = 0;
   picker_edits_ = 0;
   picker_open_ = true;
   app_.invalidate_all();
+}
+
+PickerGroup* InstrumentView::pick_list() { return picker_group_at(picker_groups_, pick_path_); }
+
+bool InstrumentView::pick_in_sounds() const {
+  const PickerGroup* g = picker_group_at(const_cast<std::vector<PickerGroup>&>(picker_groups_), pick_path_);
+  return g && g->has_sounds();
 }
 
 void InstrumentView::picker_input() {
@@ -916,13 +931,39 @@ void InstrumentView::picker_input() {
     }
     return sel != was;
   };
+  // Up a list: the one come from selected.
+  auto back_up = [&] {
+    pick_sel_ = pick_path_.back();
+    pick_path_.pop_back();
+    pick_top_ = 0;
+  };
 
-  if (pick_item_ < 0) {  // the groups
-    if (move(pick_group_, int(picker_groups_.size()))) pick_top_ = 0;
-    if (in.pressed(kB) || in.pressed(kX)) return close();
-    if (in.pressed(kA) && !picker_groups_.empty()) {
-      const PickerGroup& g = picker_groups_[size_t(pick_group_)];
-      if (g.items.empty()) {
+  PickerGroup* list = pick_list();
+  if (!list || !list->has_sounds()) {  // a list of lists (the top, or one in it)
+    std::vector<PickerGroup>& groups = list ? list->groups : picker_groups_;
+    const int n = int(groups.size());
+    pick_sel_ = std::max(0, std::min(pick_sel_, n - 1));
+    move(pick_sel_, n);
+    if (in.pressed(kX) || ((in.pressed(kB) || in.pressed(kLeft)) && pick_path_.empty())) return close();
+    if (in.pressed(kB) || in.pressed(kLeft)) {
+      back_up();
+    } else if ((in.pressed(kA) || in.pressed(kRight)) && n > 0) {
+      PickerGroup& g = groups[size_t(pick_sel_)];
+      if (g.is_bank() && !read_picker_bank(app, g)) {
+        app.message(g.fm_bank.empty() ? "No sounds in this bank" : "No sounds in " + g.fm_bank, 4);
+      } else if (!g.groups.empty() || g.has_sounds()) {
+        // Into it: at the track's sound if it's in there, else at the first (a sound tried at once).
+        pick_path_.push_back(pick_sel_);
+        pick_top_ = 0;
+        pick_sel_ = 0;
+        if (g.has_sounds()) {
+          int at = -1;
+          for (int i = 0; i < int(g.items.size()) && at < 0; ++i)
+            if (picker_item_plays(app.project().tracks[size_t(track)], g.items[size_t(i)])) at = i;
+          if (at >= 0) pick_sel_ = at;
+          else try_sound(g.items[0]);
+        }
+      } else if (in.pressed(kA)) {  // a choice
         if (g.action.kind == PickerItem::Kind::SoundFontNote) {  // only says something
           app.message(g.action.where, 6);
           return;
@@ -945,23 +986,37 @@ void InstrumentView::picker_input() {
         picker_edits_ = 0;
         return close();
       }
-      // Into the group: at the track's sound if it's in there, else the first, tried at once.
-      int gi = -1, ii = -1;
-      find_in_picker(picker_groups_, app.project().tracks[size_t(track)], gi, ii);
-      pick_item_ = gi == pick_group_ && ii >= 0 ? ii : 0;
-      pick_top_ = 0;
-      if (gi != pick_group_ || ii < 0) try_sound(g.items[size_t(pick_item_)]);
     }
-  } else {  // the sounds in a group
-    const PickerGroup& g = picker_groups_[size_t(pick_group_)];
-    if (move(pick_item_, int(g.items.size()))) try_sound(g.items[size_t(pick_item_)]);
+  } else if (list->items.empty()) {  // a bank that can't be read
+    back_up();
+  } else {  // the sounds in a list
+    const int n = int(list->items.size());
+    pick_sel_ = std::max(0, std::min(pick_sel_, n - 1));
+    if (move(pick_sel_, n)) try_sound(list->items[size_t(pick_sel_)]);
+    // Left/Right: the list before or after it beside it (the next bank), at the same place. Not
+    // between the top lists (Synth engines to Sampler).
+    const int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
+    if (step && pick_path_.size() > 1) {
+      std::vector<int> parent(pick_path_.begin(), pick_path_.end() - 1);
+      PickerGroup* up = picker_group_at(picker_groups_, parent);
+      std::vector<PickerGroup>& siblings = up ? up->groups : picker_groups_;
+      for (int s = pick_path_.back() + step; s >= 0 && s < int(siblings.size()); s += step) {
+        PickerGroup& g = siblings[size_t(s)];
+        if (!g.has_sounds() || (g.is_bank() && !read_picker_bank(app, g))) continue;
+        pick_path_.back() = s;
+        pick_sel_ = std::min(pick_sel_, int(g.items.size()) - 1);
+        pick_top_ = 0;
+        try_sound(g.items[size_t(pick_sel_)]);
+        break;
+      }
+    }
     if (in.pressed(kY)) app.audition(track, audition_note());
     if (in.pressed(kA)) {
       picker_edits_ = 0;  // kept
       const Track& kept = app.project().tracks[size_t(track)];
       app.message("Sound: " + app.sound_summary(kept));
       // A SoundFont preset: what in it isn't played, as for a library preset (now, or once loaded).
-      if (g.items[size_t(pick_item_)].kind == PickerItem::Kind::SoundFont && is_sf2_ref(kept.sampler.preset)) {
+      if (list->items[size_t(pick_sel_)].kind == PickerItem::Kind::SoundFont && is_sf2_ref(kept.sampler.preset)) {
         const std::string ref = kept.sampler.preset;
         if (const Multisample* m = app.load_multisample(ref)) app.preset_notice(track, ref, *m);
         else app.notice_when_loaded(track, ref);
@@ -970,7 +1025,7 @@ void InstrumentView::picker_input() {
     }
     if (in.pressed(kB)) {
       take_back();
-      pick_item_ = -1;
+      back_up();
     }
     if (in.pressed(kX)) {
       take_back();
@@ -986,17 +1041,37 @@ void InstrumentView::draw_picker(Canvas& c, const Rect& r) {
   const Font& fb = Font::get(FontFace::SemiBold, app_.u(kText));
   const Font& small = Font::get(FontFace::Regular, app_.u(kSmall));
   c.fill(r, th.panel);
-  const bool items = pick_item_ >= 0 && pick_group_ < int(picker_groups_.size());
-  const std::string title = items ? "Choose a sound  >  " + picker_groups_[size_t(pick_group_)].label
-                                  : "Choose a sound: a kind, then the sound (each one plays as you reach it)";
+  // The title: where we are ("Sound > DX7 banks > Dexed"), its start dropped if it's too long.
+  std::vector<std::string> trail;
+  {
+    std::vector<int> p;
+    for (int i : pick_path_) {
+      p.push_back(i);
+      if (const PickerGroup* g = picker_group_at(picker_groups_, p)) trail.push_back(g->label);
+    }
+  }
+  std::string title;
+  if (trail.empty()) {
+    title = "Choose a sound: a kind, then the sound (each one plays as you reach it)";
+  } else {
+    const float room = r.w - app_.u(24);
+    for (size_t from = 0; from <= trail.size(); ++from) {
+      title = from == 0 ? "Sound" : "...";
+      for (size_t k = from; k < trail.size(); ++k) title += "  >  " + trail[k];
+      if (small.measure(title.c_str()) <= room || from + 1 == trail.size()) break;
+    }
+  }
   c.fill(Rect{r.x, r.y, r.w, int(app_.u(24))}, th.header);
   c.text(small, r.x + app_.u(12), r.y + int(app_.u(16)), fit_text(small, title, r.w - app_.u(24)).c_str(),
          th.text_secondary);
+  const PickerGroup* list = picker_group_at(picker_groups_, pick_path_);
+  const bool items = list && list->has_sounds();
+  const std::vector<PickerGroup>& groups = list ? list->groups : picker_groups_;
   const int row_h = int(app_.u(kRowH));
   const int top_y = r.y + int(app_.u(28));
   const int visible = std::max(1, (r.bottom() - top_y) / row_h);
-  const int n = items ? int(picker_groups_[size_t(pick_group_)].items.size()) : int(picker_groups_.size());
-  const int sel = items ? pick_item_ : pick_group_;
+  const int n = items ? int(list->items.size()) : int(groups.size());
+  const int sel = std::max(0, std::min(pick_sel_, n - 1));
   if (sel < pick_top_) pick_top_ = sel;
   if (sel >= pick_top_ + visible) pick_top_ = sel - visible + 1;
   for (int i = pick_top_; i < n && i < pick_top_ + visible; ++i) {
@@ -1007,13 +1082,14 @@ void InstrumentView::draw_picker(Canvas& c, const Rect& r) {
     const int base = f.baseline_in(y, row_h);
     std::string label, right;
     if (items) {
-      const PickerItem& it = picker_groups_[size_t(pick_group_)].items[size_t(i)];
+      const PickerItem& it = list->items[size_t(i)];
       label = it.label;
       right = it.where;
     } else {
-      const PickerGroup& g = picker_groups_[size_t(i)];
+      const PickerGroup& g = groups[size_t(i)];
       label = g.label;
-      right = g.items.empty() ? std::string() : std::to_string(g.items.size()) + (g.items.size() == 1 ? " sound" : " sounds");
+      right = g.right;
+      if (!g.groups.empty() || g.has_sounds()) label += "  >";
     }
     c.text(items ? f : fb, rr.x + app_.u(10), base, label.c_str(), on ? th.chip_active_text : th.text);
     if (!right.empty())
@@ -1071,9 +1147,11 @@ std::vector<Hint> InstrumentView::hints() const {
       default: return {{"A", "record"}, {"Up/Down", "choose"}, {"Left/Right", "change"}, {"B", "close"}};
     }
   }
-  if (picker_open_ && pick_item_ < 0) return {{"Up/Down", "choose"}, {"A", "open"}, {"B", "close"}};
+  if (picker_open_ && !pick_in_sounds())
+    return {{"Up/Down", "choose"}, {"A/Right", "open"}, {"B/Left", pick_path_.empty() ? "close" : "back"}, {"X", "close"}};
   if (picker_open_)
-    return {{"Up/Down", "try the next"}, {"A", "keep it"}, {"B", "back (as before)"}, {"Y", "listen"}, {"R+Up/Down", "by 10"}};
+    return {{"Up/Down", "try the next"}, {"A", "keep it"}, {"B", "back (as before)"}, {"Left/Right", "next list"},
+            {"Y", "listen"}, {"R+Up/Down", "by 10"}};
   if (browser_open_)
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};

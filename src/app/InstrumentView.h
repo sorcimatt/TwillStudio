@@ -183,11 +183,15 @@ class InstrumentView {
   void draw_plugin(Canvas& c, const Rect& r, const Track& t);
 #endif
 
-  // The sound picker (the "Sound" row): groups, then the sounds in one, each heard as it's reached
-  // (app/SoundPicker.h). A keeps the sound, B goes back (to the sound it had, from a group's list).
+  // The sound picker (the "Sound" row): lists of lists, down to the sounds in one, each heard as
+  // it's reached (app/SoundPicker.h). A keeps the sound, B goes back up (to the sound it had, from
+  // a list of sounds); Left/Right in a list of sounds: the list beside it (the next bank).
   bool picker_open_ = false;
   std::vector<PickerGroup> picker_groups_;
-  int pick_group_ = 0, pick_item_ = -1, pick_top_ = 0;  // pick_item_ < 0: the list of groups
+  std::vector<int> pick_path_;  // the lists opened, from the top (empty: the top)
+  int pick_sel_ = 0, pick_top_ = 0;
+  PickerGroup* pick_list();     // the list open (nullptr: the top)
+  bool pick_in_sounds() const;  // it's a list of sounds
   int picker_edits_ = 0;          // 1 while a sound being tried is on the track (one undo step)
   uint64_t picker_revision_ = 0;  // the history's revision after that, to undo only our own step
   std::string picker_waiting_;    // a SoundFont preset tried while its samples load: heard once they have
