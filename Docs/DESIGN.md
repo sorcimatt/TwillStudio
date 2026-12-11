@@ -573,6 +573,14 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   and puts it back, Y listens. Trying stays one undo step.
 - **How:** a bank's list is read only when it's opened, stepped to or holds the track's sound, so
   a big banks folder costs nothing until then. Silent "(empty)" voices are left out.
+- **Seeing where you are (2026-12-11):** a path bar ("Sound > DX7 banks > Dexed", the track on the
+  right); a folder mark on rows that open, a note on sounds, a square on choices; a tag "now" on
+  the rows down to the track's sound ("before" once another is tried: what B puts back). On a
+  screen 480 units wide or more, a side panel says what the selected row is in plain words (each
+  top list has an `about`), names what's in it (a bank is read when selected, to list its sounds)
+  and what the buttons do to it. Typed on a computer, the hints name its keys, Enter for A while a
+  list is open; Menu (Esc) closes the picker or the file list as X does, and the hint bar then
+  leaves out "settings" for the list's own keys.
 
 #### SoundFonts (this fork, 2026-12-07)
 

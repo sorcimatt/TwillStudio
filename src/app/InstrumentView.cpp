@@ -841,6 +841,9 @@ void InstrumentView::open_picker() {
   // the top.
   int item = -1;
   find_in_picker(app_, picker_groups_, app_.project().tracks[size_t(app_.track())], pick_path_, item);
+  pick_home_ = pick_path_;
+  pick_home_item_ = item;
+  pick_before_ = app_.sound_summary(app_.project().tracks[size_t(app_.track())]);
   pick_sel_ = 0;
   if (item >= 0) {
     pick_sel_ = item;
@@ -855,6 +858,25 @@ void InstrumentView::open_picker() {
 }
 
 PickerGroup* InstrumentView::pick_list() { return picker_group_at(picker_groups_, pick_path_); }
+
+void InstrumentView::picker_take_back() {
+  EditHistory& h = app_.history();
+  if (picker_edits_ && h.revision() == picker_revision_) h.undo();
+  picker_edits_ = 0;
+}
+
+bool InstrumentView::cancel_list() {
+  if (picker_open_) {
+    picker_take_back();
+    picker_open_ = false;
+  } else if (browser_open_) {
+    close_browser();
+  } else {
+    return false;
+  }
+  app_.invalidate_all();
+  return true;
+}
 
 bool InstrumentView::pick_in_sounds() const {
   const PickerGroup* g = picker_group_at(const_cast<std::vector<PickerGroup>&>(picker_groups_), pick_path_);
@@ -871,10 +893,7 @@ void InstrumentView::picker_input() {
     app.invalidate_all();
   };
   // The sound being tried goes back off the track: undone, if it's still the last edit.
-  auto take_back = [&] {
-    if (picker_edits_ && h.revision() == picker_revision_) h.undo();
-    picker_edits_ = 0;
-  };
+  auto take_back = [&] { picker_take_back(); };
   // Tries a sound: on the track in place of the last one tried (so one undo step in all), heard.
   auto try_sound = [&](const PickerItem& it) {
     take_back();
@@ -1035,13 +1054,67 @@ void InstrumentView::picker_input() {
   app.invalidate(app.content_rect());
 }
 
+namespace {
+
+// Words wrapped to a width, as lines.
+std::vector<std::string> wrap_words(const Font& f, const std::string& text, float width) {
+  std::vector<std::string> lines;
+  std::string line, word;
+  auto place = [&] {
+    if (word.empty()) return;
+    const std::string with = line.empty() ? word : line + " " + word;
+    if (!line.empty() && f.measure(with.c_str()) > width) {
+      lines.push_back(line);
+      line = word;
+    } else {
+      line = with;
+    }
+    word.clear();
+  };
+  for (char ch : text) {
+    if (ch == ' ') place();
+    else word += ch;
+  }
+  place();
+  if (!line.empty()) lines.push_back(line);
+  return lines;
+}
+
+// A row's mark: a folder (it opens into more), a note (a sound) or a small square (a choice).
+enum class PickIcon { Folder, Sound, Choice };
+
+void draw_pick_icon(Canvas& c, PickIcon icon, int x, int mid, int s, Color col) {
+  const int t = std::max(1, s / 8);
+  switch (icon) {
+    case PickIcon::Folder: {
+      const int h = s * 3 / 4, y = mid - h / 2 + t;
+      c.fill(Rect{x, y - 2 * t, s * 2 / 5, 2 * t + 1}, col);  // the tab
+      c.fill_rounded(Rect{x, y, s, h}, float(t), col);
+      break;
+    }
+    case PickIcon::Sound: {
+      const int d = s / 2;
+      c.fill_rounded(Rect{x, mid + s / 2 - d * 3 / 4, d, d * 3 / 4}, d / 3.0f, col);  // the head
+      c.fill(Rect{x + d - t, mid - s / 2, t, s - d * 3 / 8}, col);                    // the stem
+      c.fill(Rect{x + d - t, mid - s / 2, d * 2 / 3, t}, col);                        // the flag
+      break;
+    }
+    case PickIcon::Choice: c.stroke_rect(Rect{x + s / 4, mid - s / 4, s / 2, s / 2}, t, col); break;
+  }
+}
+
+}  // namespace
+
 void InstrumentView::draw_picker(Canvas& c, const Rect& r) {
   const Theme& th = app_.theme();
   const Font& f = Font::get(FontFace::Regular, app_.u(kText));
   const Font& fb = Font::get(FontFace::SemiBold, app_.u(kText));
   const Font& small = Font::get(FontFace::Regular, app_.u(kSmall));
   c.fill(r, th.panel);
-  // The title: where we are ("Sound > DX7 banks > Dexed"), its start dropped if it's too long.
+  const Track& track = app_.project().tracks[size_t(app_.track())];
+
+  // The path bar: where we are ("Sound > DX7 banks > Dexed"), its start dropped if it's too long;
+  // on the right, the track.
   std::vector<std::string> trail;
   {
     std::vector<int> p;
@@ -1050,51 +1123,162 @@ void InstrumentView::draw_picker(Canvas& c, const Rect& r) {
       if (const PickerGroup* g = picker_group_at(picker_groups_, p)) trail.push_back(g->label);
     }
   }
+  const int bar_h = int(app_.u(28));
+  c.fill(Rect{r.x, r.y, r.w, bar_h}, th.header);
+  c.hline(r.x, r.right(), r.y + bar_h - 1, th.divider);
+  const int bar_base = small.baseline_in(r.y, bar_h);
+  std::string who = "Track " + std::to_string(app_.track() + 1);
+  if (!track.name.empty()) who += ": " + track.name;
+  const float who_w = small.measure(who.c_str());
+  c.text(small, r.right() - app_.u(12) - who_w, bar_base, who.c_str(), th.text_secondary);
+  const float room = r.w - app_.u(36) - who_w;
   std::string title;
-  if (trail.empty()) {
-    title = "Choose a sound: a kind, then the sound (each one plays as you reach it)";
-  } else {
-    const float room = r.w - app_.u(24);
-    for (size_t from = 0; from <= trail.size(); ++from) {
-      title = from == 0 ? "Sound" : "...";
-      for (size_t k = from; k < trail.size(); ++k) title += "  >  " + trail[k];
-      if (small.measure(title.c_str()) <= room || from + 1 == trail.size()) break;
-    }
+  for (size_t from = 0; from <= trail.size(); ++from) {
+    title = from == 0 ? "Sound" : "...";
+    for (size_t k = from; k < trail.size(); ++k) title += "  >  " + trail[k];
+    if (small.measure(title.c_str()) <= room || from >= trail.size()) break;
   }
-  c.fill(Rect{r.x, r.y, r.w, int(app_.u(24))}, th.header);
-  c.text(small, r.x + app_.u(12), r.y + int(app_.u(16)), fit_text(small, title, r.w - app_.u(24)).c_str(),
-         th.text_secondary);
-  const PickerGroup* list = picker_group_at(picker_groups_, pick_path_);
+  c.text(small, r.x + app_.u(12), bar_base, fit_text(small, title, room).c_str(), th.text);
+
+  // The list on the left; on a screen wide enough, a panel on the right saying what's selected.
+  PickerGroup* list = pick_list();
   const bool items = list && list->has_sounds();
-  const std::vector<PickerGroup>& groups = list ? list->groups : picker_groups_;
+  std::vector<PickerGroup>& groups = list ? list->groups : picker_groups_;
+  const bool side = r.w >= app_.u(480);
+  const int list_w = side ? r.w * 57 / 100 : r.w;
   const int row_h = int(app_.u(kRowH));
-  const int top_y = r.y + int(app_.u(28));
+  const int top_y = r.y + bar_h + int(app_.u(4));
   const int visible = std::max(1, (r.bottom() - top_y) / row_h);
   const int n = items ? int(list->items.size()) : int(groups.size());
   const int sel = std::max(0, std::min(pick_sel_, n - 1));
   if (sel < pick_top_) pick_top_ = sel;
   if (sel >= pick_top_ + visible) pick_top_ = sel - visible + 1;
+  // The rows on the way to the sound the track had when the picker opened are marked: "now" until
+  // another is tried, then "before" (what B goes back to).
+  const char* home_mark = picker_edits_ ? "before" : "now";
+  auto on_home_path = [&](int i) {
+    if (pick_home_.size() <= pick_path_.size()) return false;
+    if (!std::equal(pick_path_.begin(), pick_path_.end(), pick_home_.begin())) return false;
+    return pick_home_[pick_path_.size()] == i;
+  };
+  const bool home_list = pick_home_item_ >= 0 && pick_home_ == pick_path_;
+  const int icon_s = int(app_.u(13));
   for (int i = pick_top_; i < n && i < pick_top_ + visible; ++i) {
     const int y = top_y + (i - pick_top_) * row_h;
-    Rect rr{r.x + int(app_.u(6)), y, r.w - int(app_.u(12)), row_h};
+    Rect rr{r.x + int(app_.u(6)), y, list_w - int(app_.u(12)), row_h};
     const bool on = i == sel;
     if (on) c.fill(Rect{rr.x, rr.y + 1, rr.w, rr.h - 2}, th.chip_active);
     const int base = f.baseline_in(y, row_h);
-    std::string label, right;
+    const Color ink = on ? th.chip_active_text : th.text, dim = on ? th.chip_active_text : th.text_secondary;
+    std::string label, right, mark;
+    PickIcon icon = PickIcon::Sound;
     if (items) {
       const PickerItem& it = list->items[size_t(i)];
       label = it.label;
       right = it.where;
+      if (home_list && i == pick_home_item_) mark = home_mark;
     } else {
       const PickerGroup& g = groups[size_t(i)];
       label = g.label;
       right = g.right;
-      if (!g.groups.empty() || g.has_sounds()) label += "  >";
+      icon = !g.groups.empty() || g.has_sounds() ? PickIcon::Folder : PickIcon::Choice;
+      if (icon == PickIcon::Folder) label += "  >";
+      if (on_home_path(i)) mark = home_mark;
     }
-    c.text(items ? f : fb, rr.x + app_.u(10), base, label.c_str(), on ? th.chip_active_text : th.text);
-    if (!right.empty())
-      c.text(small, rr.right() - app_.u(10) - small.measure(right.c_str()), base, right.c_str(),
-             on ? th.chip_active_text : th.text_secondary);
+    draw_pick_icon(c, icon, rr.x + int(app_.u(10)), y + row_h / 2, icon_s, dim);
+    const float text_x = rr.x + app_.u(18) + icon_s;
+    float right_x = rr.right() - app_.u(10);
+    if (!right.empty()) {
+      right_x -= small.measure(right.c_str());
+      c.text(small, right_x, base, right.c_str(), dim);
+      right_x -= app_.u(10);
+    }
+    if (!mark.empty()) {
+      // A small tag in the accent colour.
+      const float mw = small.measure(mark.c_str()) + app_.u(10);
+      const Rect tag{int(right_x - mw), y + int(app_.u(5)), int(mw), row_h - int(app_.u(10))};
+      c.fill_rounded(tag, app_.u(3), on ? th.chip_active_text : th.note);
+      c.text(small, tag.x + app_.u(5), base, mark.c_str(), on ? th.chip_active : th.chip_active_text);
+      right_x = tag.x - app_.u(8);
+    }
+    c.text(items ? f : fb, text_x, base, fit_text(items ? f : fb, label, right_x - text_x).c_str(), ink);
+  }
+  if (!side || n == 0) return;
+
+  // The side panel: what the selected row is, what's in it, and what the buttons do to it.
+  const int px = r.x + list_w + int(app_.u(12));
+  const float pw = r.right() - px - app_.u(14);
+  c.vline(r.x + list_w, top_y, r.bottom() - int(app_.u(4)), th.divider);
+  struct Line {
+    std::string text;
+    const Font* font;
+    Color color;
+    int gap_before;
+  };
+  std::vector<Line> lines;
+  const int gap = int(app_.u(8));
+  auto add = [&](const std::string& text, const Font& font, Color color, int gap_before = 0) {
+    bool first = true;
+    for (const std::string& l : wrap_words(font, app_.with_keys(text), pw)) {
+      lines.push_back({l, &font, color, first ? gap_before : 0});
+      first = false;
+    }
+  };
+  if (items) {
+    const PickerItem& it = list->items[size_t(sel)];
+    const bool playing = picker_item_plays(track, it);
+    add(std::string(playing && picker_edits_ ? "Trying: " : playing ? "Now: " : "") + it.label, fb, th.text);
+    add("Sound " + std::to_string(sel + 1) + " of " + std::to_string(n) + " in " + list->label, small,
+        th.text_secondary);
+    if (picker_edits_) {
+      add("{A}: keep it", f, th.text, gap);
+      add("{B}: put back " + pick_before_, f, th.text);
+    } else {
+      add("{Up/Down}: try the others (each one plays)", f, th.text, gap);
+      add("{B}: back to the lists", f, th.text);
+    }
+    if (pick_path_.size() > 1)
+      add(std::string("{Left/Right}: the same number in the ") + (list->is_bank() ? "bank" : "list") + " before or after",
+          f, th.text);
+    add("{Y}: hear it again", f, th.text);
+  } else {
+    PickerGroup& g = groups[size_t(sel)];
+    if (g.is_bank()) read_picker_bank(app_, g);  // small, and read once: to name its sounds
+    add(g.label, fb, th.text);
+    if (!g.about.empty()) add(g.about, f, th.text_secondary, gap / 2);
+    if (on_home_path(sel)) add("The sound the track had is in here.", small, th.note, gap / 2);
+    std::vector<std::string> names;
+    size_t total = 0;
+    std::string what;
+    if (!g.groups.empty()) {
+      total = g.groups.size();
+      what = total == 1 ? "1 list inside:" : std::to_string(total) + " lists inside:";
+      for (const PickerGroup& sub : g.groups) names.push_back(sub.label);
+    } else if (!g.items.empty()) {
+      total = g.items.size();
+      what = total == 1 ? "1 sound:" : std::to_string(total) + " sounds:";
+      for (const PickerItem& it : g.items) names.push_back(it.label);
+    } else if (g.is_bank()) {
+      what = "This bank can't be read.";
+    }
+    if (!what.empty()) add(what, small, th.text_secondary, gap);
+    const size_t shown = std::min<size_t>(names.size(), 6);
+    for (size_t k = 0; k < shown; ++k) add("  " + names[k], small, th.text);
+    if (names.size() > shown) add("  ...and " + std::to_string(names.size() - shown) + " more", small, th.text_secondary);
+    const char* does = !g.groups.empty() || g.has_sounds()                     ? "{A}: open it"
+                       : g.action.kind == PickerItem::Kind::MidiOut         ? "{A}: play an external synth"
+                       : g.action.kind == PickerItem::Kind::BankFiles       ? "{A}: choose a file"
+                                                                            : "{A}: read how to add some";
+    add(does, f, th.text, gap);
+    add(pick_path_.empty() ? "{B}: close" : "{B}: back up a list", f, th.text);
+  }
+  int y = top_y + int(app_.u(4));
+  for (const Line& l : lines) {
+    const int lh = int(l.font->line_height() * 1.15f);
+    y += l.gap_before;
+    if (y + lh > r.bottom()) break;
+    c.text(*l.font, px, l.font->baseline_in(y, lh), l.text.c_str(), l.color);
+    y += lh;
   }
 }
 
@@ -1147,11 +1331,17 @@ std::vector<Hint> InstrumentView::hints() const {
       default: return {{"A", "record"}, {"Up/Down", "choose"}, {"Left/Right", "change"}, {"B", "close"}};
     }
   }
+  // On a computer Menu (Esc) closes the picker too, and is the one named (X is S there).
+  const char* close_key = app_.keyboard_labels() ? "Menu" : "X";
   if (picker_open_ && !pick_in_sounds())
-    return {{"Up/Down", "choose"}, {"A/Right", "open"}, {"B/Left", pick_path_.empty() ? "close" : "back"}, {"X", "close"}};
-  if (picker_open_)
-    return {{"Up/Down", "try the next"}, {"A", "keep it"}, {"B", "back (as before)"}, {"Left/Right", "next list"},
-            {"Y", "listen"}, {"R+Up/Down", "by 10"}};
+    return {{"Up/Down", "move"}, {"A/Right", "open"}, {"B/Left", pick_path_.empty() ? "close" : "back"}, {close_key, "close"}};
+  if (picker_open_) {
+    std::vector<Hint> out{{"Up/Down", "try"}, {"A", "keep"}, {"B", "put back"}, {close_key, "close"}};
+    if (pick_path_.size() > 1) out.push_back({"Left/Right", "other bank"});  // not between the top lists
+    out.push_back({"Y", "listen"});
+    out.push_back({"R+Up/Down", "by 10"});
+    return out;
+  }
   if (browser_open_)
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};

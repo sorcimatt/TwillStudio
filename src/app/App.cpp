@@ -2128,6 +2128,8 @@ void App::handle_global() {
   else if (in.pressed(kMenu)) menu_used_ = false;
   if (in.held(kMenu) && in.pressed(~uint32_t(kMenu))) menu_used_ = true;
   if (in.released(kMenu) && !menu_used_ && !name_edit_) {
+    // A list open on the sound page (the sound picker, the file list): Menu closes it, as its X.
+    if (view_ == View::Instrument && !inspector_open() && instrument_->cancel_list()) return;
     toggle_screen_menu();  // a second tap puts it away
     return;
   }
@@ -2328,8 +2330,14 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   // Typing a name on a computer: its letters are text, not buttons, while the editor is open.
   p_.set_typing(name_edit_ && app_has_buttons);
   // A list open: on a computer, Enter chooses in it (as A), instead of being Start.
-  p_.set_enter_chooses(app_has_buttons && !name_edit_ &&
-                       (quit_menu_ || inspector_open() || (view_ == View::Instrument && instrument_->browsing())));
+  const bool enter_chooses = app_has_buttons && !name_edit_ &&
+                             (quit_menu_ || inspector_open() || (view_ == View::Instrument && instrument_->browsing()));
+  p_.set_enter_chooses(enter_chooses);
+  // The hints then name Enter for A (and Space for Start).
+  if (enter_chooses != enter_labels_) {
+    enter_labels_ = enter_chooses;
+    if (keyboard_labels_) invalidate_all();
+  }
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
   pointer_.update(state.pointer, now, u(4));
@@ -2760,6 +2768,8 @@ void App::draw_top_bar(Canvas& c) {
 
 std::string App::key_name(const std::string& buttons) const {
   if (!keyboard_labels_) return buttons;
+  // In a list Enter is A, and Start is Space alone (Sdl2Platform::set_enter_chooses).
+  static const struct { const char* button; const char* key; } kInList[] = {{"a", "Enter"}, {"start", "Space"}};
   // As Sdl2Platform maps the keyboard; "Sel" and "L"/"R" are the hints' short forms.
   static const struct { const char* button; const char* key; } kNames[] = {
       {"a", "X"},  {"b", "Z"},  {"x", "S"},  {"y", "A"},  {"l", "Q"},          {"r", "W"},        {"l1", "Q"},
@@ -2769,8 +2779,16 @@ std::string App::key_name(const std::string& buttons) const {
   auto flush = [&] {
     std::string lower;
     for (char ch : word) lower += char(std::tolower(static_cast<unsigned char>(ch)));
+    bool named = false;
+    if (enter_labels_)
+      for (const auto& n : kInList)
+        if (lower == n.button) {
+          word = n.key;
+          named = true;
+          break;
+        }
     for (const auto& n : kNames)
-      if (lower == n.button) {
+      if (!named && lower == n.button) {
         word = n.key;
         break;
       }
@@ -2827,7 +2845,9 @@ void App::draw_hint_bar(Canvas& c) {
                                         : mixer_->hints();
     // With no button held, say where the settings are, second so that small screens show it too:
     // the panel is where to find everything else.
-    if (!input_.any_held()) hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
+    // Not over a list on the sound page: its own keys need the room.
+    if (!input_.any_held() && !(view_ == View::Instrument && instrument_->browsing()))
+      hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
   }
   // A message takes the right end; hints fill from the left, most important first, and stop
   // before they would run into it or off the screen. Each hint is its buttons as a keycap, then

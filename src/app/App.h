@@ -565,6 +565,7 @@ class App {
   void draw_name_edit(Canvas& c);
 
   Platform& p_;
+  bool enter_labels_ = false;     // key_name() names Enter for A: a list is open (set_enter_chooses)
   bool keyboard_labels_ = false;  // key_name() names keys: p_.keyboard_labels() as of this frame
   Theme theme_;
   Project project_;

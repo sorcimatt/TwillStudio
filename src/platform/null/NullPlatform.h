@@ -128,6 +128,8 @@ class NullPlatform : public Platform {
   std::vector<Command> commands;      // likewise
   bool is_computer = false;           // computer(): as a desktop window, for tests
   bool computer() const override { return is_computer; }
+  bool keyboard_keys = false;  // keyboard_labels(): the hints name a computer's keys, for tests
+  bool keyboard_labels() const override { return keyboard_keys; }
   const char* controller_name() const override { return "none"; }
   // Paths inside the data folder ("/null/...") are stored relative to it, like real ones.
   static std::string rel(const char* path) {

@@ -32,6 +32,7 @@ struct PickerItem {
 struct PickerGroup {
   std::string label;  // "DX7 sounds by kind", "Bass", "Synth & Lead 03"
   std::string right;  // shown beside it, dimmer: "12 banks", "32 sounds"
+  std::string about;  // what's in it, in a sentence (the picker's side panel; may be empty)
   std::vector<PickerGroup> groups;
   std::vector<PickerItem> items;
   PickerItem action;  // MIDI out, BankFiles (opens the bank browser), SoundFontNote

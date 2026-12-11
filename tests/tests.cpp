@@ -3023,6 +3023,24 @@ void test_ui_enter_chooses_in_lists() {
   CHECK(iv.browsing() && ui.platform.enter_chooses);
   ui.tap(kX);  // closed
   CHECK(!iv.browsing() && !ui.platform.enter_chooses);
+  // Typed on a keyboard, the hints name its keys: in a list, Enter for A (X elsewhere).
+  ui.platform.keyboard_keys = true;
+  ui.step(0);
+  CHECK(ui.app.key_name("A") == "X" && ui.app.key_name("Start") == "Enter");
+  auto sound = [&] { return ui.app.sound_summary(ui.app.project().tracks[0]); };
+  const std::string before = sound();
+  ui.tap(kA);
+  CHECK_MSG(ui.app.key_name("A/Right") == "Enter/Right" && ui.app.key_name("Start") == "Space", "%s",
+            ui.app.key_name("A/Right").c_str());
+  // Menu (Esc) closes the picker as X does: the sound being tried is taken back.
+  ui.tap(kDown);
+  CHECK_MSG(sound() != before, "%s", before.c_str());
+  ui.tap(kMenu);
+  CHECK(!iv.browsing() && !ui.app.inspector_open() && sound() == before);
+  CHECK(ui.app.key_name("A") == "X");
+  // With the picker shut, Menu is the settings again.
+  ui.tap(kMenu);
+  CHECK(ui.app.inspector_open());
 }
 
 void test_ui_track_settings_engine_to_sampler() {

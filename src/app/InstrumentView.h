@@ -45,6 +45,9 @@ class InstrumentView {
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
   bool picking() const { return picker_open_; }  // the sound picker is open
+  // Closes the sound picker (the sound being tried taken back) or the file list, as their X does:
+  // Menu (Esc on a computer). False if neither was open.
+  bool cancel_list();
 #if TWILL_PLUGINS
   bool browsing() const { return browser_open_ || plugins_open_ || picker_open_; }
 #else
@@ -192,10 +195,17 @@ class InstrumentView {
   int pick_sel_ = 0, pick_top_ = 0;
   PickerGroup* pick_list();     // the list open (nullptr: the top)
   bool pick_in_sounds() const;  // it's a list of sounds
+  // Where the track's sound was when the picker opened: the lists down to it and its place in the
+  // last (-1: the list itself is the choice, e.g. MIDI out; an empty path: not in the picker), and
+  // its name, to say what B puts back.
+  std::vector<int> pick_home_;
+  int pick_home_item_ = -1;
+  std::string pick_before_;
   int picker_edits_ = 0;          // 1 while a sound being tried is on the track (one undo step)
   uint64_t picker_revision_ = 0;  // the history's revision after that, to undo only our own step
   std::string picker_waiting_;    // a SoundFont preset tried while its samples load: heard once they have
   void open_picker();
+  void picker_take_back();  // the sound being tried off the track: undone, if it's still the last edit
   void picker_input();
   void draw_picker(Canvas& c, const Rect& r);
 

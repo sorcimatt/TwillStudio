@@ -116,6 +116,7 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
       if (std::find(order.begin(), order.end(), c.first) == order.end()) order.push_back(c.first);
     PickerGroup kinds;
     kinds.label = "DX7 sounds by kind";
+    kinds.about = "Every DX7 bank sorted by the kind of sound it holds: basses, pianos, pads, brass...";
     for (const std::string& cat : order) {
       auto found = by_category.find(cat);
       if (found == by_category.end()) continue;
@@ -140,8 +141,10 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
   {
     PickerGroup banks;
     banks.label = "DX7 banks";
+    banks.about = "Every DX7 bank by folder: the three that come with Twill, then the banks folder's.";
     PickerGroup own;
     own.label = "Twill's own";
+    own.about = "The three DX7 banks that come with Twill.";
     for (int b = 0; b < 3; ++b) own.groups.push_back(bank_group("Twill's own " + std::to_string(b + 1), "", 2 + b));
     own.right = "3 banks";
     banks.groups.push_back(std::move(own));
@@ -153,6 +156,7 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
   // The other synth engines.
   PickerGroup engines;
   engines.label = "Synth engines";
+  engines.about = "Twill's other synths, each a sound of its own: its knobs then shape it.";
   for (int e = 0; e < PlaitsVoice::kNumEngines; ++e) {
     if (e >= 2 && e <= 4) continue;
     PickerItem it;
@@ -167,6 +171,7 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
   // The sampler's four engines (since 0.9.0 each is an entry of the Engine row).
   PickerGroup sampler;
   sampler.label = "Sampler: drums, samples";
+  sampler.about = "Plays recordings: a drum kit, one sample, a sample cut in slices, or many samples across the keys.";
   const std::pair<SamplerMode, const char*> modes[] = {{SamplerMode::Kit, "Drum kit"},
                                                        {SamplerMode::Single, "Sampler"},
                                                        {SamplerMode::Slice, "Slicer"},
@@ -192,6 +197,7 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
     app.forget_sf2_errors();  // a file put right since is read again
     PickerGroup sf;
     sf.label = "SoundFonts";
+    sf.about = "The .sf2 files in the soundfonts folder, each with its instruments.";
     for (const std::string& name : names) {
       const std::string file = std::string(kSoundFontsFolder) + "/" + name;
       PickerGroup g;
@@ -244,6 +250,7 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
       sf.label = "SoundFonts: none yet";
       sf.action.kind = PickerItem::Kind::SoundFontNote;
       sf.action.where = "Put .sf2 files in the soundfonts folder (TwillStudio/soundfonts) to play them here";
+      sf.about = sf.action.where + ".";
     } else {
       sf.right = count(sf.groups.size(), "file", "files");
     }
@@ -253,10 +260,12 @@ std::vector<PickerGroup> sound_picker_groups(App& app) {
   PickerGroup midi;
   midi.label = "MIDI out: an external synth";
   midi.action.kind = PickerItem::Kind::MidiOut;
+  midi.about = "The track plays a synth plugged in by MIDI, instead of a sound of Twill's.";
   groups.push_back(std::move(midi));
   PickerGroup files_group;
   files_group.label = "DX7: a bank file...";
   files_group.action.kind = PickerItem::Kind::BankFiles;
+  files_group.about = "Opens the file list, to choose any DX7 bank file (.syx). Its sounds are then on the Patch row.";
   groups.push_back(std::move(files_group));
   return groups;
 }
